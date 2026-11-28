@@ -2416,15 +2416,20 @@ async def toggle_universe_item_ignored(
     tmdb_id: int,
     media_type: str,
     is_ignored: bool,
-) -> bool:
-    """Alterna se uma obra de um universo está ignorada para o usuário."""
+) -> Dict[str, bool]:
+    """
+    Alterna se uma obra de um universo está ignorada para o usuário.
+    Se o usuário já segue o universo e ignora uma obra que está na biblioteca apenas como
+    'plan_to_watch' ou 'upcoming' (sem progresso/nota/favorito), ela também é removida da biblioteca.
+    Obras em 'watching', 'completed', 'watched', 'dropped' ou com qualquer progresso são preservadas.
+    """
     stmt = select(Universe).where(Universe.universe_key == universe_key)
     res = await db.execute(stmt)
     universe = res.scalars().first()
     if not universe:
         universe = await get_or_create_universe(db, universe_key, user_id=user_id)
         if not universe:
-            return False
+            return {"success": False, "removed_from_library": False}
 
     ign_stmt = select(UserUniverseIgnoredItem).where(
         UserUniverseIgnoredItem.user_id == user_id,
@@ -2435,22 +2440,67 @@ async def toggle_universe_item_ignored(
     ign_res = await db.execute(ign_stmt)
     existing = ign_res.scalars().first()
 
-    if is_ignored and not existing:
-        db.add(
-            UserUniverseIgnoredItem(
-                user_id=user_id,
-                universe_id=universe.id,
-                tmdb_id=tmdb_id,
-                media_type=media_type,
+    if is_ignored:
+        changed = False
+        removed_from_library = False
+
+        if not existing:
+            db.add(
+                UserUniverseIgnoredItem(
+                    user_id=user_id,
+                    universe_id=universe.id,
+                    tmdb_id=tmdb_id,
+                    media_type=media_type,
+                )
             )
+            changed = True
+
+        # Verifica se o usuário já segue este universo
+        uu_stmt = select(UserUniverse).where(
+            UserUniverse.user_id == user_id,
+            UserUniverse.universe_id == universe.id,
         )
-        await db.commit()
-        return True
+        uu_res = await db.execute(uu_stmt)
+        is_following = uu_res.scalars().first() is not None
+
+        if is_following:
+            li_stmt = (
+                select(UserListItem)
+                .join(Media, UserListItem.media_id == Media.id)
+                .options(selectinload(UserListItem.episodes))
+                .where(
+                    UserListItem.user_id == user_id,
+                    Media.tmdb_id == tmdb_id,
+                    Media.media_type == media_type,
+                )
+            )
+            li_res = await db.execute(li_stmt)
+            list_item = li_res.scalars().first()
+
+            if list_item and list_item.status in ("plan_to_watch", "upcoming"):
+                has_progress = (
+                    bool(list_item.rating and list_item.rating > 0)
+                    or bool(list_item.is_favorite)
+                    or bool(list_item.rewatch_count and list_item.rewatch_count > 0)
+                    or bool(list_item.episodes_watched_count and list_item.episodes_watched_count > 0)
+                    or bool(list_item.episodes)
+                )
+                if not has_progress:
+                    await db.delete(list_item)
+                    removed_from_library = True
+                    changed = True
+
+        if changed:
+            await db.commit()
+            if removed_from_library:
+                invalidate_user_stats_cache(str(user_id))
+            return {"success": True, "removed_from_library": removed_from_library}
+        return {"success": False, "removed_from_library": False}
     elif not is_ignored and existing:
         await db.delete(existing)
         await db.commit()
-        return True
-    return False
+        return {"success": True, "removed_from_library": False}
+    return {"success": False, "removed_from_library": False}
 
 
 async def update_universe_settings(

@@ -211,7 +211,7 @@ async def toggle_item_ignored(
     user_id: str = Depends(get_current_user_id),
 ):
     """Alterna o status de ignorado de uma obra específica no universo."""
-    success = await toggle_universe_item_ignored(
+    result = await toggle_universe_item_ignored(
         db,
         UUID(str(user_id)),
         universe_key,
@@ -219,7 +219,12 @@ async def toggle_item_ignored(
         payload.media_type,
         payload.is_ignored,
     )
-    return {"success": success, "tmdb_id": tmdb_id, "is_ignored": payload.is_ignored}
+    return {
+        "success": result["success"],
+        "tmdb_id": tmdb_id,
+        "is_ignored": payload.is_ignored,
+        "removed_from_library": result["removed_from_library"],
+    }
 
 
 @router.patch("/{universe_key}/settings")
