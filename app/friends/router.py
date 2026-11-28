@@ -32,7 +32,9 @@ from app.friends.services import (
     get_recommendation_eligibility,
     send_friend_recommendations,
     get_received_recommendations,
-    update_recommendation_status
+    get_sent_recommendations,
+    update_recommendation_status,
+    cancel_sent_recommendation
 )
 
 router = APIRouter(prefix="/friends", tags=["friends"])
@@ -197,6 +199,18 @@ async def list_received_recommendations(
     return await get_received_recommendations(db, u_uuid, status_filter=status, limit=limit, offset=offset)
 
 
+@router.get("/recommendations/sent", response_model=List[FriendRecommendationResponse])
+async def list_sent_recommendations(
+    status: str = Query("all", pattern="^(all|pending|accepted|dismissed)$"),
+    limit: int = Query(50, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    current_user_id: str = Depends(get_current_user_id),
+    db: AsyncSession = Depends(get_db)
+):
+    u_uuid = parse_uuid(current_user_id)
+    return await get_sent_recommendations(db, u_uuid, status_filter=status, limit=limit, offset=offset)
+
+
 @router.patch("/recommendations/{recommendation_id}/status", response_model=FriendRecommendationResponse)
 async def update_status(
     recommendation_id: uuid.UUID,
@@ -206,4 +220,14 @@ async def update_status(
 ):
     u_uuid = parse_uuid(current_user_id)
     return await update_recommendation_status(db, u_uuid, recommendation_id, payload.status)
+
+
+@router.delete("/recommendations/{recommendation_id}")
+async def delete_sent_recommendation(
+    recommendation_id: uuid.UUID,
+    current_user_id: str = Depends(get_current_user_id),
+    db: AsyncSession = Depends(get_db)
+):
+    u_uuid = parse_uuid(current_user_id)
+    return await cancel_sent_recommendation(db, u_uuid, recommendation_id)
 

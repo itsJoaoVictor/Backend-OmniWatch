@@ -1120,3 +1120,146 @@ async def update_recommendation_status(
         user_list_status=None
     )
 
+
+async def get_sent_recommendations(
+    db: AsyncSession,
+    current_user_id: uuid.UUID,
+    status_filter: str = "all",
+    limit: int = 50,
+    offset: int = 0
+) -> List[FriendRecommendationResponse]:
+    # Reconcilia indicações pendentes cujo destinatário já adicionou o título à própria lista
+    pending_in_list_stmt = (
+        select(FriendRecommendation)
+        .join(
+            Media,
+            and_(
+                Media.tmdb_id == FriendRecommendation.tmdb_id,
+                Media.media_type == FriendRecommendation.media_type,
+            ),
+        )
+        .join(
+            UserListItem,
+            and_(
+                UserListItem.media_id == Media.id,
+                UserListItem.user_id == FriendRecommendation.recipient_id,
+            ),
+        )
+        .where(
+            FriendRecommendation.sender_id == current_user_id,
+            FriendRecommendation.status == "pending",
+        )
+    )
+    pending_in_list_res = await db.execute(pending_in_list_stmt)
+    reconciled_recs = pending_in_list_res.scalars().all()
+    if reconciled_recs:
+        for rec_to_accept in reconciled_recs:
+            rec_to_accept.status = "accepted"
+        await db.commit()
+
+    stmt = (
+        select(FriendRecommendation)
+        .where(FriendRecommendation.sender_id == current_user_id)
+        .order_by(FriendRecommendation.created_at.desc())
+    )
+    if status_filter in ("pending", "accepted", "dismissed"):
+        stmt = stmt.where(FriendRecommendation.status == status_filter)
+
+    stmt = stmt.limit(limit).offset(offset)
+    res = await db.execute(stmt)
+    recs = res.scalars().all()
+
+    if not recs:
+        return []
+
+    recipient_ids = list({r.recipient_id for r in recs})
+    users_res = await db.execute(select(User).where(User.id.in_(recipient_ids + [current_user_id])))
+    users_dict = {u.id: u for u in users_res.scalars().all()}
+
+    tmdb_keys = {(r.tmdb_id, r.media_type) for r in recs}
+    media_filters = [and_(Media.tmdb_id == tid, Media.media_type == mtype) for tid, mtype in tmdb_keys]
+    media_res = await db.execute(select(Media).where(or_(*media_filters)))
+    medias = media_res.scalars().all()
+    media_by_key = {(m.tmdb_id, m.media_type): m for m in medias}
+
+    media_ids = [m.id for m in medias]
+    recipient_list_map = {}
+    if media_ids and recipient_ids:
+        list_res = await db.execute(
+            select(UserListItem).where(
+                UserListItem.user_id.in_(recipient_ids),
+                UserListItem.media_id.in_(media_ids)
+            )
+        )
+        for it in list_res.scalars().all():
+            recipient_list_map[(it.user_id, it.media_id)] = it.status
+
+    current_user = users_dict.get(current_user_id)
+    sender_summary = UserSummary(
+        id=current_user.id,
+        name=current_user.name,
+        username=current_user.username,
+        email=current_user.email
+    ) if current_user else UserSummary(id=current_user_id, name="Você")
+
+    results: List[FriendRecommendationResponse] = []
+    for r in recs:
+        rcp = users_dict.get(r.recipient_id)
+        recipient_summary = UserSummary(
+            id=rcp.id,
+            name=rcp.name,
+            username=rcp.username,
+            email=rcp.email
+        ) if rcp else UserSummary(id=r.recipient_id, name="Amigo")
+
+        m = media_by_key.get((r.tmdb_id, r.media_type))
+        recipient_list_status = recipient_list_map.get((r.recipient_id, m.id)) if m else None
+
+        results.append(
+            FriendRecommendationResponse(
+                id=r.id,
+                sender=sender_summary,
+                recipient=recipient_summary,
+                media_type=r.media_type,
+                tmdb_id=r.tmdb_id,
+                media_title=r.media_title,
+                media_poster_path=r.media_poster_path,
+                media_release_date=r.media_release_date,
+                media_vote_average=r.media_vote_average,
+                message=r.message,
+                status=r.status,
+                created_at=r.created_at,
+                updated_at=r.updated_at,
+                in_user_list=recipient_list_status is not None,
+                user_list_status=recipient_list_status
+            )
+        )
+
+    return results
+
+
+async def cancel_sent_recommendation(
+    db: AsyncSession,
+    current_user_id: uuid.UUID,
+    recommendation_id: uuid.UUID
+) -> dict:
+    stmt = select(FriendRecommendation).where(
+        FriendRecommendation.id == recommendation_id,
+        FriendRecommendation.sender_id == current_user_id
+    )
+    res = await db.execute(stmt)
+    rec = res.scalar_one_or_none()
+    if not rec:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Indicação não encontrada.")
+
+    if rec.status != "pending":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Apenas indicações pendentes podem ser canceladas."
+        )
+
+    await db.delete(rec)
+    await db.commit()
+    return {"message": "Indicação cancelada com sucesso.", "id": str(recommendation_id)}
+
+
