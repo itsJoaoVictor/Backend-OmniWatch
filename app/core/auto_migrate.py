@@ -646,6 +646,24 @@ async def run_auto_migrations():
                 CREATE INDEX IF NOT EXISTS ix_media_content_tier
                 ON media (content_tier);
             """))
+            await session.execute(text("""
+                ALTER TABLE universe_items
+                ADD COLUMN IF NOT EXISTS content_format VARCHAR;
+            """))
+            await session.execute(text("""
+                ALTER TABLE universe_items
+                ADD COLUMN IF NOT EXISTS content_tier VARCHAR;
+            """))
+            await session.execute(text("""
+                UPDATE universe_items ui
+                SET content_format = m.content_format,
+                    content_tier = m.content_tier
+                FROM media m
+                WHERE ui.tmdb_id = m.tmdb_id
+                  AND ui.media_type = m.media_type
+                  AND ui.content_format IS NULL
+                  AND m.content_format IS NOT NULL;
+            """))
             await session.commit()
             logger.info("✅ [AutoMigrate] Colunas 'origin', 'content_format', 'content_tier' e índices validados.")
 

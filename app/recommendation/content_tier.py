@@ -191,8 +191,11 @@ def classify_content(
 
     # 4. Curtas e One-Shots (apenas quando há runtime válido < 40 ou marcador explícito)
     if media_type == "movie":
-        has_short_kw = bool({"short film", "short", "one-shot", "marvel one-shot"} & kw_set)
-        has_short_title = any(marker in title_lower for marker in ("one-shot", "curta-metragem"))
+        has_short_kw = bool({"short film", "short", "one-shot", "one shot", "marvel one-shot"} & kw_set)
+        has_short_title = any(
+            marker in title_lower
+            for marker in ("one-shot", "one shot", "curta-metragem", "curta metragem")
+        )
         if (0 < runtime < 40) or has_short_kw or has_short_title:
             return ("short", "satellite")
 
@@ -200,7 +203,13 @@ def classify_content(
     has_special_kw = bool({"tv special", "holiday special", "special presentation"} & kw_set)
     has_special_title = any(
         marker in title_lower
-        for marker in ("special presentation", "apresentação especial", "especial de natal", "holiday special")
+        for marker in (
+            "special presentation",
+            "apresentação especial",
+            "especial de natal",
+            "especial de festas",
+            "holiday special",
+        )
     )
     if has_special_kw or has_special_title:
         return ("special", "satellite")

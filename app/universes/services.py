@@ -26,6 +26,7 @@ from app.universes.schemas import (
     UniverseSuggestionResponse,
     UniverseFollowRequest,
     ToggleIgnoreItemRequest,
+    BulkToggleIgnoreRequest,
     UpdateUniverseSettingsRequest,
 )
 from app.media.models import Media
@@ -376,6 +377,8 @@ async def _fetch_tmdb_keyword_members(
                 "release_date": release_date,
                 "poster_path": item.get("poster_path"),
                 "backdrop_path": item.get("backdrop_path"),
+                "genre_ids": item.get("genre_ids") or [],
+                "overview": item.get("overview") or "",
             }
 
     movies_p1, tv_p1 = await asyncio.gather(
@@ -772,6 +775,11 @@ async def _enrich_universe_members(
                 entry["backdrop_path"] = entry.get("backdrop_path") or m.backdrop_path
                 entry["collection_name"] = entry.get("collection_name") or m.collection_name
                 entry["keywords_list"] = m.keywords or []
+                entry["genres"] = m.genres or []
+                entry["runtime"] = m.runtime or 0
+                if getattr(m, "content_format", None) and getattr(m, "content_tier", None):
+                    entry["content_format"] = m.content_format
+                    entry["content_tier"] = m.content_tier
                 if m.media_type == "movie" and m.collection_tmdb_id and m.collection_tmdb_id > 0:
                     child_col_ids.add(m.collection_tmdb_id)
 
@@ -781,7 +789,10 @@ async def _enrich_universe_members(
     async def fetch_missing_item(key: Tuple[int, str]):
         tid, mtype = key
         async with semaphore:
-            data = await tmdb_client._get(f"/{mtype}/{tid}", params={"language": "pt-BR"})
+            data = await tmdb_client._get(
+                f"/{mtype}/{tid}",
+                params={"language": "pt-BR", "append_to_response": "keywords"},
+            )
         title_cand = data.get("title") or data.get("name") if data else None
         if not data or not title_cand or _is_non_latin(title_cand):
             async with semaphore:
@@ -811,6 +822,10 @@ async def _enrich_universe_members(
         is_recap = _check_is_recap(final_title, data.get("overview"), kw_list, mtype)
         if is_recap:
             return key, None
+        raw_rt = data.get("runtime")
+        if not raw_rt and mtype == "tv":
+            ep_rts = data.get("episode_run_time") or []
+            raw_rt = ep_rts[0] if ep_rts else 0
         return key, {
             "tmdb_id": tid,
             "media_type": mtype,
@@ -819,6 +834,10 @@ async def _enrich_universe_members(
             "poster_path": data.get("poster_path"),
             "backdrop_path": data.get("backdrop_path"),
             "collection_name": col_name,
+            "genres": data.get("genres") or [],
+            "runtime": int(raw_rt or 0),
+            "keywords_list": kw_list,
+            "overview": data.get("overview") or "",
             "is_recap": False,
         }
 
@@ -858,6 +877,8 @@ async def _enrich_universe_members(
                         "poster_path": part.get("poster_path"),
                         "backdrop_path": part.get("backdrop_path"),
                         "collection_name": col_name,
+                        "genre_ids": part.get("genre_ids") or [],
+                        "overview": part.get("overview") or "",
                         "is_recap": False,
                     }
                 elif not members_map[key].get("collection_name") and col_name:
@@ -878,16 +899,23 @@ async def _enrich_universe_members(
 
     cand["child_collection_ids"] = child_col_ids
 
-    # 5. Filtro preventivo estrito: Remove qualquer recap/compilação remanescente e ordena por data
-    cleaned_members = [
-        v for v in members_map.values()
-        if not _check_is_recap(
+    # 5. Filtro preventivo estrito: Remove qualquer recap/compilação remanescente, classifica formato/tier e ordena por data
+    from app.recommendation.content_tier import classify_content
+    cleaned_members = []
+    u_marker = cand.get("universe_key") or "universe"
+    for v in members_map.values():
+        if _check_is_recap(
             v.get("title", ""),
             v.get("overview"),
             v.get("keywords_list") or v.get("keywords"),
             v.get("media_type", "movie"),
-        )
-    ]
+        ):
+            continue
+        if not v.get("content_format") or not v.get("content_tier"):
+            c_fmt, c_tier = classify_content({**v, "universe_key": u_marker})
+            v["content_format"] = c_fmt
+            v["content_tier"] = c_tier
+        cleaned_members.append(v)
     cleaned_members.sort(key=lambda x: x.get("release_date") or "9999-12-31")
     return cleaned_members
 
@@ -2063,6 +2091,14 @@ async def get_or_create_universe(
         seen_pairs.add((tid, mtype))
         local_m = local_media_map.get((tid, mtype))
 
+        from app.recommendation.content_tier import classify_content
+        c_fmt = m.get("content_format") or (local_m.content_format if local_m else None)
+        c_tier = m.get("content_tier") or (local_m.content_tier if local_m else None)
+        if not c_fmt or not c_tier:
+            c_fmt, c_tier = classify_content(
+                local_m if (local_m and (local_m.genres or local_m.runtime or local_m.keywords)) else {**m, "universe_key": universe_key}
+            )
+
         u_item = UniverseItem(
             universe_id=universe.id,
             media_id=local_m.id if local_m else None,
@@ -2073,6 +2109,8 @@ async def get_or_create_universe(
             poster_path=m.get("poster_path") or (local_m.poster_path if local_m else None),
             backdrop_path=m.get("backdrop_path") or (local_m.backdrop_path if local_m else None),
             collection_name=m.get("collection_name") or (local_m.collection_name if local_m else None),
+            content_format=c_fmt,
+            content_tier=c_tier,
         )
         db.add(u_item)
 
@@ -2526,9 +2564,91 @@ async def _sync_universe_ignore_cross_effects(
     )
     if (getattr(del_other, "rowcount", 0) or 0) > 0 or (getattr(del_dis, "rowcount", 0) or 0) > 0:
         changed_cross = True
+
+    added_to_library = False
+    new_status: Optional[str] = None
+    try:
+        uu_res = await db.execute(
+            select(UserUniverse).where(
+                UserUniverse.user_id == user_id,
+                UserUniverse.universe_id == universe_id,
+            )
+        )
+        uu = uu_res.scalars().first()
+        if uu is not None and uu.auto_add:
+            existing_li = (
+                await db.execute(
+                    select(UserListItem.id)
+                    .join(Media, UserListItem.media_id == Media.id)
+                    .where(
+                        UserListItem.user_id == user_id,
+                        Media.tmdb_id == tmdb_id,
+                        Media.media_type == media_type,
+                    )
+                )
+            ).scalars().first()
+            if existing_li is None:
+                m_obj = (
+                    await db.execute(
+                        select(Media).where(
+                            Media.tmdb_id == tmdb_id,
+                            Media.media_type == media_type,
+                        )
+                    )
+                ).scalars().first()
+                if not m_obj:
+                    ui_row = (
+                        await db.execute(
+                            select(UniverseItem, Universe)
+                            .join(Universe, Universe.id == UniverseItem.universe_id)
+                            .where(
+                                UniverseItem.universe_id == universe_id,
+                                UniverseItem.tmdb_id == tmdb_id,
+                                UniverseItem.media_type == media_type,
+                            )
+                        )
+                    ).first()
+                    if ui_row:
+                        from app.recommendation.content_tier import classify_content
+                        ui_obj, u_obj = ui_row
+                        m_obj = Media(
+                            tmdb_id=ui_obj.tmdb_id,
+                            media_type=ui_obj.media_type,
+                            title=ui_obj.title,
+                            poster_path=ui_obj.poster_path,
+                            backdrop_path=ui_obj.backdrop_path,
+                            release_date=ui_obj.release_date,
+                            collection_name=ui_obj.collection_name,
+                            universe_key=u_obj.universe_key,
+                            universe_name=u_obj.name,
+                            content_format=getattr(ui_obj, "content_format", None),
+                            content_tier=getattr(ui_obj, "content_tier", None),
+                        )
+                        if not m_obj.content_tier:
+                            m_obj.content_format, m_obj.content_tier = classify_content(m_obj)
+                        db.add(m_obj)
+                        await db.flush()
+                if m_obj:
+                    new_status = "plan_to_watch" if is_date_released(m_obj.release_date) else "upcoming"
+                    db.add(
+                        UserListItem(
+                            user_id=user_id,
+                            media_id=m_obj.id,
+                            status=new_status,
+                        )
+                    )
+                    added_to_library = True
+                    changed_cross = True
+    except Exception as readd_err:
+        logger.warning(f"[Universes] Falha ao re-adicionar item restaurado {tmdb_id} na biblioteca: {readd_err}")
+
     await db.commit()
+    if added_to_library:
+        invalidate_user_stats_cache(str(user_id))
     await mark_user_recommendations_stale(db, str(user_id))
     recommendations_seen_cache.delete_prefix(str(user_id))
+    if added_to_library:
+        return {"changed": True, "added_to_library": True, "new_status": new_status}  # type: ignore[return-value]
     return changed_cross
 
 
@@ -2630,17 +2750,386 @@ async def toggle_universe_item_ignored(
     elif not is_ignored and existing:
         await db.delete(existing)
         await db.commit()
+        sync_res: Any = False
         if settings.HIDDEN_SYNC_ENABLED:
-            await _sync_universe_ignore_cross_effects(
+            sync_res = await _sync_universe_ignore_cross_effects(
                 db, user_id, universe.id, tmdb_id, media_type, False
             )
+        if isinstance(sync_res, dict) and sync_res.get("added_to_library"):
+            return {
+                "success": True,
+                "removed_from_library": False,
+                "added_to_library": True,
+                "new_status": sync_res.get("new_status"),
+            }
         return {"success": True, "removed_from_library": False}
     elif not is_ignored and settings.HIDDEN_SYNC_ENABLED:
-        cross_cleared = await _sync_universe_ignore_cross_effects(
+        cross_cleared: Any = await _sync_universe_ignore_cross_effects(
             db, user_id, universe.id, tmdb_id, media_type, False
         )
-        return {"success": cross_cleared, "removed_from_library": False}
+        if isinstance(cross_cleared, dict) and cross_cleared.get("added_to_library"):
+            return {
+                "success": True,
+                "removed_from_library": False,
+                "added_to_library": True,
+                "new_status": cross_cleared.get("new_status"),
+            }
+        return {"success": bool(cross_cleared), "removed_from_library": False}
     return {"success": False, "removed_from_library": False}
+
+
+async def bulk_toggle_universe_items_ignored(
+    db: AsyncSession,
+    user_id: UUID,
+    universe_key: str,
+    content_formats: Optional[List[str]] = None,
+    explicit_items: Optional[List[Tuple[int, str]]] = None,
+    is_ignored: bool = True,
+) -> Dict[str, Any]:
+    """
+    Oculta ou restaura em lote obras de um universo por formato ('making_of', 'short',
+    'talk', 'special', ou 'satellite' para todos os extras) ou lista explícita,
+    executando apenas queries em lote O(1) e protegendo obras já assistidas/avaliadas.
+    """
+    from app.recommendation.content_tier import classify_content
+    from app.core.cache import recommendations_seen_cache
+    from app.recommendation.models import UserDismissedRecommendation, UserRecommendation
+    from app.recommendation.service import mark_user_recommendations_stale
+    from sqlalchemy.orm.attributes import flag_modified
+
+    stmt = (
+        select(Universe)
+        .options(selectinload(Universe.items))
+        .where(Universe.universe_key == universe_key)
+    )
+    res = await db.execute(stmt)
+    universe = res.scalars().first()
+    if not universe:
+        universe = await get_or_create_universe(db, universe_key, user_id=user_id)
+        if not universe:
+            return {
+                "success": False,
+                "is_ignored": is_ignored,
+                "affected_count": 0,
+                "removed_from_library_count": 0,
+                "added_to_library_count": 0,
+                "skipped_watched_count": 0,
+                "affected_items": [],
+                "removed_tmdb_ids": [],
+            }
+
+    fmt_set = {f.strip().lower() for f in (content_formats or []) if f and f.strip()}
+    explicit_set = {(int(tid), mtype or "movie") for tid, mtype in (explicit_items or [])}
+    if not fmt_set and not explicit_set:
+        return {
+            "success": False,
+            "is_ignored": is_ignored,
+            "affected_count": 0,
+            "removed_from_library_count": 0,
+            "added_to_library_count": 0,
+            "skipped_watched_count": 0,
+            "affected_items": [],
+            "removed_tmdb_ids": [],
+        }
+
+    uu_res = await db.execute(
+        select(UserUniverse).where(
+            UserUniverse.user_id == user_id,
+            UserUniverse.universe_id == universe.id,
+        )
+    )
+    uu = uu_res.scalars().first()
+    is_following = uu is not None
+    auto_add = uu.auto_add if uu else True
+
+    universe_tmdb_ids = [it.tmdb_id for it in universe.items if it.tmdb_id is not None]
+    user_items_by_pair: Dict[Tuple[int, str], Tuple[UserListItem, Media]] = {}
+    media_by_pair: Dict[Tuple[int, str], Media] = {}
+    if universe_tmdb_ids:
+        m_res = await db.execute(select(Media).where(Media.tmdb_id.in_(universe_tmdb_ids)))
+        for m in m_res.scalars().all():
+            media_by_pair[(m.tmdb_id, m.media_type)] = m
+
+        li_res = await db.execute(
+            select(UserListItem, Media)
+            .join(Media, UserListItem.media_id == Media.id)
+            .options(selectinload(UserListItem.episodes))
+            .where(
+                UserListItem.user_id == user_id,
+                Media.tmdb_id.in_(universe_tmdb_ids),
+            )
+        )
+        for uli, m in li_res.all():
+            user_items_by_pair[(m.tmdb_id, m.media_type)] = (uli, m)
+
+    target_items: List[UniverseItem] = []
+    skipped_watched_count = 0
+
+    for it in universe.items:
+        if _check_is_recap(it.title, None, None, it.media_type):
+            continue
+        pair = (it.tmdb_id, it.media_type)
+        m_obj = media_by_pair.get(pair)
+        c_fmt = getattr(it, "content_format", None) or (m_obj.content_format if m_obj else None)
+        c_tier = getattr(it, "content_tier", None) or (m_obj.content_tier if m_obj else None)
+        if not c_fmt or not c_tier:
+            if m_obj and (m_obj.genres or m_obj.runtime or m_obj.keywords):
+                c_fmt, c_tier = classify_content({
+                    "media_type": it.media_type,
+                    "title": it.title,
+                    "genres": m_obj.genres,
+                    "runtime": m_obj.runtime,
+                    "keywords": m_obj.keywords,
+                    "universe_key": universe.universe_key,
+                })
+            else:
+                c_fmt, c_tier = classify_content({
+                    "media_type": it.media_type,
+                    "title": it.title,
+                    "universe_key": universe.universe_key,
+                })
+
+        is_explicit = pair in explicit_set
+        is_fmt_match = (c_fmt in fmt_set) or ("satellite" in fmt_set and c_tier == "satellite")
+        if not is_explicit and not is_fmt_match:
+            continue
+
+        uli_tuple = user_items_by_pair.get(pair)
+        if is_ignored and not is_explicit and uli_tuple is not None:
+            uli = uli_tuple[0]
+            has_progress = (
+                uli.status in ("completed", "watched", "watching", "dropped")
+                or bool(uli.rating and uli.rating > 0)
+                or bool(uli.is_favorite)
+                or bool(uli.rewatch_count and uli.rewatch_count > 0)
+                or bool(uli.episodes_watched_count and uli.episodes_watched_count > 0)
+                or bool(uli.episodes)
+            )
+            if has_progress:
+                skipped_watched_count += 1
+                continue
+
+        target_items.append(it)
+
+    if not target_items:
+        return {
+            "success": True,
+            "is_ignored": is_ignored,
+            "affected_count": 0,
+            "removed_from_library_count": 0,
+            "added_to_library_count": 0,
+            "skipped_watched_count": skipped_watched_count,
+            "affected_items": [],
+            "removed_tmdb_ids": [],
+        }
+
+    target_pairs = [(it.tmdb_id, it.media_type) for it in target_items]
+    target_pair_set = set(target_pairs)
+    target_tmdbs = list({tid for tid, _ in target_pairs})
+    removed_from_library_count = 0
+    added_to_library_count = 0
+    removed_tmdb_ids: List[int] = []
+
+    if is_ignored:
+        univ_pairs_to_insert: Set[Tuple[UUID, int, str]] = {
+            (universe.id, tid, mtype) for tid, mtype in target_pairs
+        }
+        if settings.HIDDEN_SYNC_ENABLED and target_tmdbs:
+            sib_res = await db.execute(
+                select(
+                    UniverseItem.universe_id,
+                    UniverseItem.tmdb_id,
+                    UniverseItem.media_type,
+                ).where(UniverseItem.tmdb_id.in_(target_tmdbs))
+            )
+            for s_uid, s_tid, s_mtype in sib_res.all():
+                if (s_tid, s_mtype) in target_pair_set:
+                    univ_pairs_to_insert.add((s_uid, s_tid, s_mtype))
+
+        ins_vals = [
+            {
+                "id": uuid4(),
+                "user_id": user_id,
+                "universe_id": u_id,
+                "tmdb_id": tid,
+                "media_type": mtype,
+                "origin": "universe",
+            }
+            for u_id, tid, mtype in univ_pairs_to_insert
+        ]
+        ins_stmt = pg_insert(UserUniverseIgnoredItem).values(ins_vals)
+        await db.execute(
+            ins_stmt.on_conflict_do_update(
+                index_elements=["user_id", "universe_id", "tmdb_id", "media_type"],
+                set_={"origin": "universe"},
+            )
+        )
+
+        if is_following:
+            for tid, mtype in target_pairs:
+                uli_tuple = user_items_by_pair.get((tid, mtype))
+                if not uli_tuple:
+                    continue
+                uli = uli_tuple[0]
+                if uli.status in ("plan_to_watch", "upcoming"):
+                    has_progress = (
+                        bool(uli.rating and uli.rating > 0)
+                        or bool(uli.is_favorite)
+                        or bool(uli.rewatch_count and uli.rewatch_count > 0)
+                        or bool(uli.episodes_watched_count and uli.episodes_watched_count > 0)
+                        or bool(uli.episodes)
+                    )
+                    if not has_progress:
+                        await db.delete(uli)
+                        removed_from_library_count += 1
+                        removed_tmdb_ids.append(tid)
+
+        await db.commit()
+        if removed_from_library_count > 0:
+            invalidate_user_stats_cache(str(user_id))
+
+        if settings.HIDDEN_SYNC_ENABLED:
+            try:
+                rec_res = await db.execute(
+                    select(UserRecommendation).where(UserRecommendation.user_id == user_id)
+                )
+                rec = rec_res.scalars().first()
+                if rec:
+                    rec_keys = {(mtype, tid) for tid, mtype in target_pairs}
+                    rec.explore_items = [
+                        x for x in (rec.explore_items or [])
+                        if (x.get("media_type", "movie"), x.get("id") or x.get("tmdb_id")) not in rec_keys
+                    ]
+                    rec.recent_vibe_items = [
+                        x for x in (rec.recent_vibe_items or [])
+                        if (x.get("media_type", "movie"), x.get("id") or x.get("tmdb_id")) not in rec_keys
+                    ]
+                    if isinstance(rec.upcoming_items, dict):
+                        up_m = [
+                            x for x in (rec.upcoming_items.get("movies") or [])
+                            if ("movie", x.get("id") or x.get("tmdb_id")) not in rec_keys
+                        ]
+                        up_t = [
+                            x for x in (rec.upcoming_items.get("tv") or rec.upcoming_items.get("series") or [])
+                            if ("tv", x.get("id") or x.get("tmdb_id")) not in rec_keys
+                        ]
+                        rec.upcoming_items = {"movies": up_m, "tv": up_t}
+                        flag_modified(rec, "upcoming_items")
+                    if rec.personas_items:
+                        new_personas = []
+                        for p in rec.personas_items:
+                            p_copy = dict(p)
+                            p_copy["recommendations"] = [
+                                x for x in (p.get("recommendations") or [])
+                                if (x.get("media_type", "movie"), x.get("id") or x.get("tmdb_id")) not in rec_keys
+                            ]
+                            new_personas.append(p_copy)
+                        rec.personas_items = new_personas
+                        flag_modified(rec, "personas_items")
+                    rec.is_stale = True
+                    flag_modified(rec, "explore_items")
+                    flag_modified(rec, "recent_vibe_items")
+                    await db.commit()
+            except Exception as ej_err:
+                logger.warning(f"[Universes] Falha ao ejetar itens em lote das recomendações: {ej_err}")
+            recommendations_seen_cache.delete_prefix(str(user_id))
+    else:
+        pair_conds_ign = [
+            and_(
+                UserUniverseIgnoredItem.tmdb_id == tid,
+                UserUniverseIgnoredItem.media_type == mtype,
+            )
+            for tid, mtype in target_pairs
+        ]
+        if settings.HIDDEN_SYNC_ENABLED:
+            await db.execute(
+                delete(UserUniverseIgnoredItem).where(
+                    UserUniverseIgnoredItem.user_id == user_id,
+                    or_(*pair_conds_ign),
+                )
+            )
+            pair_conds_dis = [
+                and_(
+                    UserDismissedRecommendation.tmdb_id == tid,
+                    UserDismissedRecommendation.media_type == mtype,
+                )
+                for tid, mtype in target_pairs
+            ]
+            await db.execute(
+                delete(UserDismissedRecommendation).where(
+                    UserDismissedRecommendation.user_id == user_id,
+                    or_(*pair_conds_dis),
+                )
+            )
+        else:
+            await db.execute(
+                delete(UserUniverseIgnoredItem).where(
+                    UserUniverseIgnoredItem.user_id == user_id,
+                    UserUniverseIgnoredItem.universe_id == universe.id,
+                    or_(*pair_conds_ign),
+                )
+            )
+
+        if is_following and auto_add:
+            new_medias: List[Media] = []
+            for it in target_items:
+                pair = (it.tmdb_id, it.media_type)
+                if pair in user_items_by_pair:
+                    continue
+                m_obj = media_by_pair.get(pair)
+                if not m_obj:
+                    m_obj = Media(
+                        tmdb_id=it.tmdb_id,
+                        media_type=it.media_type,
+                        title=it.title,
+                        poster_path=it.poster_path,
+                        backdrop_path=it.backdrop_path,
+                        release_date=it.release_date,
+                        collection_name=it.collection_name,
+                        universe_key=universe.universe_key,
+                        universe_name=universe.name,
+                        content_format=getattr(it, "content_format", None),
+                        content_tier=getattr(it, "content_tier", None),
+                    )
+                    if not m_obj.content_tier:
+                        m_obj.content_format, m_obj.content_tier = classify_content(m_obj)
+                    db.add(m_obj)
+                    media_by_pair[pair] = m_obj
+                    new_medias.append(m_obj)
+            if new_medias:
+                await db.flush()
+            for it in target_items:
+                pair = (it.tmdb_id, it.media_type)
+                if pair in user_items_by_pair:
+                    continue
+                m_obj = media_by_pair[pair]
+                is_rel = is_date_released(it.release_date)
+                db.add(
+                    UserListItem(
+                        user_id=user_id,
+                        media_id=m_obj.id,
+                        status="plan_to_watch" if is_rel else "upcoming",
+                    )
+                )
+                added_to_library_count += 1
+
+        await db.commit()
+        if added_to_library_count > 0:
+            invalidate_user_stats_cache(str(user_id))
+        if settings.HIDDEN_SYNC_ENABLED:
+            await mark_user_recommendations_stale(db, str(user_id))
+            recommendations_seen_cache.delete_prefix(str(user_id))
+
+    return {
+        "success": True,
+        "is_ignored": is_ignored,
+        "affected_count": len(target_pairs),
+        "removed_from_library_count": removed_from_library_count,
+        "added_to_library_count": added_to_library_count,
+        "skipped_watched_count": skipped_watched_count,
+        "affected_items": [{"tmdb_id": tid, "media_type": mtype} for tid, mtype in target_pairs],
+        "removed_tmdb_ids": removed_tmdb_ids,
+    }
 
 
 async def update_universe_settings(
@@ -2859,6 +3348,154 @@ async def _build_universe_detail_response(
     canonical_items = [it for it in universe.items if not _check_is_recap(it.title, None, None, it.media_type)]
     canonical_pairs = {(it.tmdb_id, it.media_type) for it in canonical_items}
 
+    # Auto-enriquecimento de content_format / content_tier para itens reais de UniverseItem ainda sem classificação
+    from app.recommendation.content_tier import classify_content
+    orm_missing_fmt = [
+        it for it in canonical_items
+        if isinstance(it, UniverseItem) and not getattr(it, "content_format", None)
+    ]
+    if orm_missing_fmt:
+        try:
+            missing_tmdbs = list({it.tmdb_id for it in orm_missing_fmt if it.tmdb_id is not None})
+            local_m_by_pair: Dict[Tuple[int, str], Media] = {}
+            if missing_tmdbs:
+                m_res = await db.execute(select(Media).where(Media.tmdb_id.in_(missing_tmdbs)))
+                for m_row in m_res.scalars().all():
+                    local_m_by_pair[(m_row.tmdb_id, m_row.media_type)] = m_row
+
+            still_need_tmdb: List[UniverseItem] = []
+            dirty_fmt = False
+            for u_it in orm_missing_fmt:
+                m_row = local_m_by_pair.get((u_it.tmdb_id, u_it.media_type))
+                if m_row and (m_row.genres or m_row.runtime or m_row.keywords):
+                    c_fmt, c_tier = classify_content(
+                        {
+                            "media_type": u_it.media_type,
+                            "title": u_it.title,
+                            "genres": m_row.genres,
+                            "runtime": m_row.runtime,
+                            "keywords": m_row.keywords,
+                            "universe_key": universe.universe_key,
+                        }
+                    )
+                    u_it.content_format = c_fmt
+                    u_it.content_tier = c_tier
+                    m_row.content_format = c_fmt
+                    m_row.content_tier = c_tier
+                    dirty_fmt = True
+                else:
+                    still_need_tmdb.append(u_it)
+
+            if still_need_tmdb:
+                sem_cls = asyncio.Semaphore(16)
+
+                async def _fetch_fmt_one(target_it: UniverseItem):
+                    try:
+                        async with sem_cls:
+                            tdata = await tmdb_client._get(
+                                f"/{target_it.media_type}/{target_it.tmdb_id}",
+                                params={"language": "pt-BR", "append_to_response": "keywords"},
+                            )
+                        if not tdata:
+                            return target_it, None
+                        kw_block = tdata.get("keywords") or {}
+                        kw_list = (
+                            kw_block.get("keywords") or kw_block.get("results") or []
+                            if isinstance(kw_block, dict)
+                            else (kw_block if isinstance(kw_block, list) else [])
+                        )
+                        rt = tdata.get("runtime")
+                        if not rt and target_it.media_type == "tv":
+                            eps_rt = tdata.get("episode_run_time") or []
+                            rt = eps_rt[0] if eps_rt else 0
+                        return target_it, classify_content(
+                            {
+                                "media_type": target_it.media_type,
+                                "title": target_it.title,
+                                "overview": tdata.get("overview") or "",
+                                "genres": tdata.get("genres") or [],
+                                "runtime": int(rt or 0),
+                                "keywords_list": kw_list,
+                                "universe_key": universe.universe_key,
+                            }
+                        )
+                    except Exception:
+                        return target_it, None
+
+                inline_batch = still_need_tmdb[:45]
+                rest_batch = still_need_tmdb[45:]
+                try:
+                    fetched_pairs = await asyncio.wait_for(
+                        asyncio.gather(*(_fetch_fmt_one(x) for x in inline_batch)),
+                        timeout=3.5,
+                    )
+                    for target_it, cls_res in fetched_pairs:
+                        if cls_res:
+                            target_it.content_format, target_it.content_tier = cls_res
+                            m_row = local_m_by_pair.get((target_it.tmdb_id, target_it.media_type))
+                            if m_row:
+                                m_row.content_format, m_row.content_tier = cls_res
+                            dirty_fmt = True
+                except asyncio.TimeoutError:
+                    rest_batch = still_need_tmdb
+
+                if rest_batch:
+                    rest_ids = [(x.id, x.tmdb_id, x.media_type, x.title) for x in rest_batch]
+                    u_key_copy = universe.universe_key
+
+                    async def _bg_finish_classify():
+                        try:
+                            sem_bg = asyncio.Semaphore(12)
+                            async with AsyncSessionLocal() as bg_db:
+                                for ui_id, tid, mtype, utitle in rest_ids:
+                                    try:
+                                        async with sem_bg:
+                                            tdata = await tmdb_client._get(
+                                                f"/{mtype}/{tid}",
+                                                params={"language": "pt-BR", "append_to_response": "keywords"},
+                                            )
+                                        if not tdata:
+                                            continue
+                                        kw_block = tdata.get("keywords") or {}
+                                        kw_list = (
+                                            kw_block.get("keywords") or kw_block.get("results") or []
+                                            if isinstance(kw_block, dict)
+                                            else []
+                                        )
+                                        rt = tdata.get("runtime")
+                                        if not rt and mtype == "tv":
+                                            eps_rt = tdata.get("episode_run_time") or []
+                                            rt = eps_rt[0] if eps_rt else 0
+                                        c_fmt, c_tier = classify_content(
+                                            {
+                                                "media_type": mtype,
+                                                "title": utitle,
+                                                "overview": tdata.get("overview") or "",
+                                                "genres": tdata.get("genres") or [],
+                                                "runtime": int(rt or 0),
+                                                "keywords_list": kw_list,
+                                                "universe_key": u_key_copy,
+                                            }
+                                        )
+                                        db_ui = (
+                                            await bg_db.execute(select(UniverseItem).where(UniverseItem.id == ui_id))
+                                        ).scalars().first()
+                                        if db_ui:
+                                            db_ui.content_format = c_fmt
+                                            db_ui.content_tier = c_tier
+                                    except Exception:
+                                        pass
+                                await bg_db.commit()
+                        except Exception:
+                            pass
+
+                    asyncio.create_task(_bg_finish_classify())
+
+            if dirty_fmt:
+                await db.commit()
+        except Exception as cls_err:
+            logger.warning(f"[Universes] Falha ao classificar formatos em {universe.universe_key}: {cls_err}")
+
     # Auto-healing de obras dispensadas nas Recomendações que ainda não estavam gravadas em user_universe_ignored_items
     # (ex.: universo ainda não seguido ou criado após o dismiss)
     if settings.HIDDEN_SYNC_ENABLED and dismissed_pairs:
@@ -2922,6 +3559,17 @@ async def _build_universe_detail_response(
             ratings_sum += float(rating)
             rated_count += 1
 
+        c_fmt = getattr(item, "content_format", None)
+        c_tier = getattr(item, "content_tier", None)
+        if not c_fmt or not c_tier:
+            c_fmt, c_tier = classify_content(
+                {
+                    "media_type": item.media_type,
+                    "title": item.title,
+                    "universe_key": universe.universe_key,
+                }
+            )
+
         items_resp.append(
             UniverseItemResponse(
                 id=item.id,
@@ -2939,6 +3587,8 @@ async def _build_universe_detail_response(
                 ignored_origin=ignored_origins.get(pair) if is_ignored else None,
                 is_dismissed_in_recs=pair in dismissed_pairs,
                 is_recap=is_recap,
+                content_format=c_fmt,
+                content_tier=c_tier,
             )
         )
 
@@ -3149,6 +3799,9 @@ async def sync_universe_from_sources(
             existing.poster_path = m.get("poster_path") or existing.poster_path
             existing.backdrop_path = m.get("backdrop_path") or existing.backdrop_path
             existing.collection_name = m.get("collection_name") or existing.collection_name
+            if m.get("content_format") and m.get("content_tier"):
+                existing.content_format = m["content_format"]
+                existing.content_tier = m["content_tier"]
         else:
             u_item = UniverseItem(
                 universe_id=universe.id,
@@ -3159,6 +3812,8 @@ async def sync_universe_from_sources(
                 poster_path=m.get("poster_path"),
                 backdrop_path=m.get("backdrop_path"),
                 collection_name=m.get("collection_name"),
+                content_format=m.get("content_format"),
+                content_tier=m.get("content_tier"),
             )
             db.add(u_item)
             new_items.append(u_item)

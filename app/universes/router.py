@@ -14,6 +14,7 @@ from app.universes.schemas import (
     UniverseSuggestionResponse,
     UniverseFollowRequest,
     ToggleIgnoreItemRequest,
+    BulkToggleIgnoreRequest,
     UpdateUniverseSettingsRequest,
 )
 from app.universes.services import (
@@ -29,6 +30,7 @@ from app.universes.services import (
     get_dismissed_universe_suggestions,
     schedule_universe_suggestions_scan,
     toggle_universe_item_ignored,
+    bulk_toggle_universe_items_ignored,
     update_universe_settings,
     purge_recap_items_from_all_universes,
 )
@@ -225,7 +227,28 @@ async def toggle_item_ignored(
         "tmdb_id": tmdb_id,
         "is_ignored": payload.is_ignored,
         "removed_from_library": result["removed_from_library"],
+        "added_to_library": bool(result.get("added_to_library", False)),
+        "new_status": result.get("new_status"),
     }
+
+
+@router.post("/{universe_key}/bulk-toggle-ignore")
+async def bulk_toggle_items_ignored(
+    universe_key: str,
+    payload: BulkToggleIgnoreRequest,
+    db: AsyncSession = Depends(get_db),
+    user_id: str = Depends(get_current_user_id),
+):
+    """Oculta ou restaura em lote obras do universo por formato (making_of, short, talk, special, satellite)."""
+    explicit_pairs = [(it.tmdb_id, it.media_type) for it in (payload.items or [])]
+    return await bulk_toggle_universe_items_ignored(
+        db=db,
+        user_id=UUID(str(user_id)),
+        universe_key=universe_key,
+        content_formats=payload.content_formats,
+        explicit_items=explicit_pairs,
+        is_ignored=payload.is_ignored,
+    )
 
 
 @router.patch("/{universe_key}/settings")

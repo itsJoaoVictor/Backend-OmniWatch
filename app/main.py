@@ -54,6 +54,27 @@ async def lifespan(app: FastAPI):
     # Aplica migrações do banco de dados automaticamente no startup
     await run_auto_migrations()
 
+    async def _delayed_content_tier_backfill():
+        await asyncio.sleep(4)
+        try:
+            from sqlalchemy import text
+            from backfill_content_tier import backfill_content_tiers
+            await backfill_content_tiers()
+            async with AsyncSessionLocal() as db:
+                await db.execute(text("""
+                    UPDATE universe_items ui
+                    SET content_format = m.content_format,
+                        content_tier = m.content_tier
+                    FROM media m
+                    WHERE ui.tmdb_id = m.tmdb_id
+                      AND ui.media_type = m.media_type
+                      AND ui.content_format IS NULL
+                      AND m.content_format IS NOT NULL;
+                """))
+                await db.commit()
+        except Exception as e:
+            logger.warning(f"⚠️ [Startup] Erro ao executar backfill de content_tier no boot: {e}")
+
     async def _delayed_future_media_migration():
         await asyncio.sleep(12)
         await migrate_existing_future_media()
@@ -71,6 +92,7 @@ async def lifespan(app: FastAPI):
     # t=6s: heal/sync de recomendações | t=8s: expurgo recaps de universos | t=12s: migração future_media
     # t=18s: push de lançamentos do dia (loop dedicado a cada 30m) | t=25s: calendário TMDB /changes
     # t=45s: sugestões de coleções | t=75s: sugestões de universos | t=110s: sync coleções | t=135s: sync universos | t=180s: ranker
+    tier_backfill_task = asyncio.create_task(_delayed_content_tier_backfill())
     fut_mig_task = asyncio.create_task(_delayed_future_media_migration())
     univ_purge_task = asyncio.create_task(_delayed_universe_recap_purge())
     recs_sync_task = asyncio.create_task(run_recommendations_daily_sync_loop(interval_hours=24))
@@ -82,6 +104,7 @@ async def lifespan(app: FastAPI):
     univ_sync_task = asyncio.create_task(run_universe_sync_loop(interval_hours=24, initial_delay_seconds=135))
     ranker_task = asyncio.create_task(run_ranker_training_loop(interval_hours=24))
     yield
+    tier_backfill_task.cancel()
     fut_mig_task.cancel()
     univ_purge_task.cancel()
     release_notif_task.cancel()

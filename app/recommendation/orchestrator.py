@@ -1959,10 +1959,17 @@ async def get_upcoming_recommendations(
 
     # Filtrar itens que o usuário já adicionou na lista ou dispensou usando chave canônica (media_type, tmdb_id)
     from app.tracking.services import get_user_list
-    from app.recommendation.service import get_hidden_media_keys
+    from app.recommendation.service import (
+        get_hidden_media_keys,
+        get_user_dismissed_records,
+        build_enriched_dismissed_snapshots,
+        DismissPenaltyContext,
+    )
     user_list = await get_user_list(db, user_id)
     seen_media_keys = {(item.media.media_type, item.media.tmdb_id) for item in user_list if item.media}
     dismissed_keys = await get_hidden_media_keys(db, user_id)
+    dismissed_records = await get_user_dismissed_records(db, user_id)
+    dismissed_snapshots = await build_enriched_dismissed_snapshots(db, dismissed_records, user_id=user_id)
     seen_media_keys = seen_media_keys.union(dismissed_keys)
 
     user_item_snapshots = []
@@ -1973,6 +1980,8 @@ async def get_upcoming_recommendations(
                 "title": getattr(m, "title", None) if m else None,
                 "media_type": getattr(m, "media_type", "movie") if m else "movie",
                 "embedding": getattr(m, "embedding", None) if m else None,
+                "content_format": getattr(m, "content_format", None) if m else None,
+                "content_tier": getattr(m, "content_tier", None) if m else None,
                 "media_obj": m,
                 "rating": getattr(it, "rating", None),
                 "status": getattr(it, "status", None),
@@ -1982,6 +1991,12 @@ async def get_upcoming_recommendations(
             })
         except Exception:
             pass
+
+    upcoming_penalty_ctx = (
+        DismissPenaltyContext(dismissed_snapshots, user_items=user_item_snapshots)
+        if dismissed_snapshots
+        else None
+    )
 
     filtered_candidates = [
         c for c in upcoming_candidates
@@ -2061,7 +2076,13 @@ async def get_upcoming_recommendations(
         elif "✨ História Original" not in top_tags:
             top_tags.append("✨ História Original")
 
-        c["match_score"] = omni["match_score"]
+        up_score = omni["match_score"]
+        if upcoming_penalty_ctx is not None:
+            up_pen = upcoming_penalty_ctx.score_penalty(cand_emb, candidate=c)
+            if up_pen > 0:
+                up_score = max(0.0, round(up_score - up_pen, 1))
+
+        c["match_score"] = up_score
         c["match_tags"] = top_tags[:3]
         c["is_preliminary"] = omni.get("is_preliminary", False)
 
@@ -2160,9 +2181,18 @@ async def get_recent_vibe_recommendations(
                 if bt:
                     seen_series_titles_vibe.add(bt)
 
-    from app.recommendation.service import get_hidden_media_keys
+    from app.recommendation.service import (
+        get_hidden_media_keys,
+        get_user_dismissed_records,
+        build_enriched_dismissed_snapshots,
+        DismissPenaltyContext,
+    )
     from app.recommendation.models import UserRecommendation
     dismissed_keys = await get_hidden_media_keys(db, str(user_id))
+    dismissed_records_vibe = await get_user_dismissed_records(db, str(user_id))
+    dismissed_snapshots_vibe = await build_enriched_dismissed_snapshots(
+        db, dismissed_records_vibe, user_id=str(user_id)
+    )
     excluded_keys = seen_keys.union(dismissed_keys)
     if exclude_keys:
         excluded_keys = excluded_keys.union(exclude_keys)
@@ -2272,6 +2302,32 @@ async def get_recent_vibe_recommendations(
 
     # 6. Pontuação de Afinidade com a Vibe
     scored_vibe: List[Dict[str, Any]] = []
+    all_vibe_user_snapshots = []
+    for it in list_items:
+        m = getattr(it, "media", None)
+        if not m:
+            continue
+        ep_list = getattr(it, "episodes", []) or []
+        ep_rewatches = sum((getattr(ep, "rewatch_count", 0) or 0) for ep in ep_list)
+        all_vibe_user_snapshots.append({
+            "title": getattr(m, "title", None),
+            "media_type": getattr(m, "media_type", "movie"),
+            "embedding": getattr(m, "embedding", None),
+            "content_format": getattr(m, "content_format", None),
+            "content_tier": getattr(m, "content_tier", None),
+            "media_obj": m,
+            "rating": getattr(it, "rating", None),
+            "status": getattr(it, "status", None),
+            "is_favorite": getattr(it, "is_favorite", False),
+            "rewatch_count": getattr(it, "rewatch_count", 0) or 0,
+            "ep_rewatches": ep_rewatches,
+        })
+    vibe_penalty_ctx = (
+        DismissPenaltyContext(dismissed_snapshots_vibe, user_items=all_vibe_user_snapshots)
+        if dismissed_snapshots_vibe
+        else None
+    )
+
     seen_after_enrich_vibe: Set[Tuple[str, int]] = set()
     for c in enriched:
         ckey = (c.get("media_type", "movie"), c.get("id"))
@@ -2298,6 +2354,10 @@ async def get_recent_vibe_recommendations(
         )
 
         score = omni["match_score"]
+        if vibe_penalty_ctx is not None:
+            v_pen = vibe_penalty_ctx.score_penalty(cand_emb, candidate=c)
+            if v_pen > 0:
+                score = max(0.0, round(score - v_pen, 1))
         tags = omni["match_tags"]
         if "✨ Na Sua Vibe" not in tags:
             tags.insert(0, "✨ Na Sua Vibe")

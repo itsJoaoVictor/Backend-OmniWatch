@@ -42,6 +42,8 @@ class UniverseItem(Base):
     poster_path = Column(String, nullable=True)
     backdrop_path = Column(String, nullable=True)
     collection_name = Column(String, nullable=True)
+    content_format = Column(String, nullable=True)
+    content_tier = Column(String, nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
 
     universe = relationship("Universe", back_populates="items")

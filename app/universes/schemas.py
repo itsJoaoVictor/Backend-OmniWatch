@@ -19,6 +19,12 @@ class ToggleIgnoreItemRequest(BaseModel):
     is_ignored: bool
 
 
+class BulkToggleIgnoreRequest(BaseModel):
+    content_formats: List[str] = []
+    items: List[IgnoredItemPayload] = []
+    is_ignored: bool = True
+
+
 class UpdateUniverseSettingsRequest(BaseModel):
     auto_add: bool
 
@@ -39,6 +45,8 @@ class UniverseItemResponse(BaseModel):
     ignored_origin: Optional[str] = None
     is_dismissed_in_recs: bool = False
     is_recap: bool = False
+    content_format: Optional[str] = None
+    content_tier: Optional[str] = None
 
     class Config:
         from_attributes = True

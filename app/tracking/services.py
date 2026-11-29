@@ -590,6 +590,42 @@ async def get_user_list_paginated(
         "counts": counts,
     }
 
+async def _clear_hidden_records_sync(
+    db: AsyncSession,
+    user_uuid: uuid.UUID,
+    tmdb_id: int,
+    media_type: str,
+) -> bool:
+    """Remove imediatamente registros de oculto/dispensa quando o usuário adiciona a obra manualmente."""
+    try:
+        from app.core.config import settings
+        if not settings.HIDDEN_SYNC_ENABLED:
+            return False
+        from sqlalchemy import delete as sql_delete
+        from app.recommendation.models import UserDismissedRecommendation
+        from app.universes.models import UserUniverseIgnoredItem
+
+        mtype = media_type or "movie"
+        r1 = await db.execute(
+            sql_delete(UserDismissedRecommendation).where(
+                UserDismissedRecommendation.user_id == user_uuid,
+                UserDismissedRecommendation.tmdb_id == tmdb_id,
+                UserDismissedRecommendation.media_type == mtype,
+            )
+        )
+        r2 = await db.execute(
+            sql_delete(UserUniverseIgnoredItem).where(
+                UserUniverseIgnoredItem.user_id == user_uuid,
+                UserUniverseIgnoredItem.tmdb_id == tmdb_id,
+                UserUniverseIgnoredItem.media_type == mtype,
+            )
+        )
+        return bool((getattr(r1, "rowcount", 0) or 0) > 0 or (getattr(r2, "rowcount", 0) or 0) > 0)
+    except Exception as e:
+        logger.warning(f"Erro ao limpar registros ocultos na adição manual de {tmdb_id}: {e}")
+        return False
+
+
 async def _accept_pending_friend_recommendations(
     db: AsyncSession,
     user_uuid: uuid.UUID,
@@ -822,7 +858,8 @@ async def add_to_list(db: AsyncSession, user_id: str, item: UserListItemCreate, 
         accepted_count = await _accept_pending_friend_recommendations(
             db, user_uuid, media.tmdb_id, media.media_type
         )
-        if changed or accepted_count > 0:
+        unhidden = await _clear_hidden_records_sync(db, user_uuid, media.tmdb_id, media.media_type)
+        if changed or accepted_count > 0 or unhidden:
             await db.commit()
         if changed:
             await db.refresh(existing_item)
@@ -857,6 +894,7 @@ async def add_to_list(db: AsyncSession, user_id: str, item: UserListItemCreate, 
     )
     db.add(new_item)
     await _accept_pending_friend_recommendations(db, user_uuid, media.tmdb_id, media.media_type)
+    await _clear_hidden_records_sync(db, user_uuid, media.tmdb_id, media.media_type)
     await db.commit()
     await db.refresh(new_item)
     
