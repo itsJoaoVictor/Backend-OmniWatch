@@ -28,6 +28,7 @@ class UserListItem(Base):
     __table_args__ = (
         Index("idx_user_list_items_user_watched", "user_id", "last_watched_at"),
         Index("idx_user_list_items_user_status", "user_id", "status"),
+        Index("idx_user_list_items_user_created", "user_id", "created_at"),
         UniqueConstraint("user_id", "media_id", name="uq_user_list_items_user_media"),
     )
 

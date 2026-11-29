@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, status, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, status, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 from typing import List, Optional
 from pydantic import TypeAdapter
@@ -7,11 +7,12 @@ from app.core.database import get_db
 from app.auth.dependencies import get_current_user_id
 from app.tracking.schemas import (
     UserListItemCreate, UserListItemUpdate, UserListItemResponse, UserListItemCompactResponse,
+    UserListPaginatedResponse,
     UserEpisodeProgressCreate, UserEpisodeProgressResponse, UserEpisodeRatingUpdate,
     UserEpisodeRewatchUpdate, MediaRankingResponse, PeopleRankingResponse
 )
 from app.tracking.services import (
-    get_user_list, add_to_list, update_list_item, remove_from_list, add_episode_progress
+    get_user_list, get_user_list_paginated, add_to_list, update_list_item, remove_from_list, add_episode_progress
 )
 
 router = APIRouter()
@@ -20,12 +21,46 @@ _user_list_compact_adapter = TypeAdapter(List[UserListItemCompactResponse])
 @router.get("/my-list", response_model=List[UserListItemCompactResponse])
 async def get_my_list(
     status: Optional[str] = None,
+    sort_by: str = Query("recent"),
     user_id: str = Depends(get_current_user_id),
     db: AsyncSession = Depends(get_db)
 ):
-    items = await get_user_list(db, user_id, status_filter=status)
+    items = await get_user_list(db, user_id, status_filter=status, sort_by=sort_by)
     return Response(
         content=_user_list_compact_adapter.dump_json(items),
+        media_type="application/json"
+    )
+
+@router.get("/my-list/paginated", response_model=UserListPaginatedResponse)
+async def get_my_list_paginated(
+    page: int = Query(1, ge=1),
+    page_size: int = Query(24, ge=1, le=100),
+    sort_by: str = Query("recent"),
+    media_type: Optional[str] = Query(None),
+    status: Optional[str] = Query(None),
+    favorites: bool = Query(False),
+    rating_filter: Optional[str] = Query(None),
+    progress_filter: Optional[str] = Query(None),
+    search: Optional[str] = Query(None),
+    user_id: str = Depends(get_current_user_id),
+    db: AsyncSession = Depends(get_db)
+):
+    data = await get_user_list_paginated(
+        db=db,
+        user_id=user_id,
+        page=page,
+        page_size=page_size,
+        sort_by=sort_by,
+        media_type=media_type,
+        status_filter=status,
+        favorites=favorites,
+        rating_filter=rating_filter,
+        progress_filter=progress_filter,
+        search=search,
+    )
+    validated = UserListPaginatedResponse.model_validate(data)
+    return Response(
+        content=validated.model_dump_json(),
         media_type="application/json"
     )
 

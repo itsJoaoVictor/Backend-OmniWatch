@@ -2754,6 +2754,7 @@ async def _build_universe_detail_response(
 async def get_user_universes(
     db: AsyncSession,
     user_id: UUID,
+    sort_by: str = "recent",
 ) -> List[UserUniverseDetailResponse]:
     """Lista todos os universos seguidos pelo usuário com progresso e notas."""
     stmt = (
@@ -2817,6 +2818,20 @@ async def get_user_universes(
             ignored_pairs=ignored_map.get(universe.id, set()),
         )
         results.append(detail)
+    if sort_by == "progress_desc":
+        def _univ_progress(u: UserUniverseDetailResponse):
+            active_total = (
+                u.active_items
+                if u.active_items is not None
+                else max(0, (u.total_items or 0) - (u.ignored_items_count or 0))
+            )
+            pct = (u.watched_items / active_total) if active_total > 0 else 0.0
+            return (-pct, (u.name or "").lower())
+
+        results.sort(key=_univ_progress)
+    elif sort_by == "name_asc":
+        results.sort(key=lambda u: (u.name or "").lower())
+
     return results
 
 

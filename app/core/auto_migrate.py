@@ -49,6 +49,10 @@ async def run_auto_migrations():
                 CREATE INDEX IF NOT EXISTS ix_user_list_items_user_id_is_favorite 
                 ON user_list_items (user_id, is_favorite);
             """))
+            await session.execute(text("""
+                CREATE INDEX IF NOT EXISTS idx_user_list_items_user_created 
+                ON user_list_items (user_id, created_at DESC);
+            """))
             await session.commit()
             logger.info("✅ [AutoMigrate] Coluna 'is_favorite' e índices validados no banco de dados.")
 

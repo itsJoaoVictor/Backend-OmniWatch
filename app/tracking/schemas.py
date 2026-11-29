@@ -74,6 +74,31 @@ class UserListItemCompactResponse(UserListItemBase):
     class Config:
         from_attributes = True
 
+class MyListCountsResponse(BaseModel):
+    all: int = 0
+    plan_to_watch: int = 0
+    upcoming: int = 0
+    watching: int = 0
+    completed: int = 0
+    dropped: int = 0
+    favorites: int = 0
+    base_total: int = 0
+    rated: int = 0
+    unrated: int = 0
+    up_to_date: int = 0
+    pending: int = 0
+    has_series: bool = False
+
+class UserListPaginatedResponse(BaseModel):
+    items: List[UserListItemCompactResponse]
+    total: int
+    page: int
+    page_size: int
+    total_pages: int
+    has_more: bool
+    sort_by: str
+    counts: MyListCountsResponse
+
 class UserEpisodeProgressCreate(BaseModel):
     season_number: int
     episode_number: int

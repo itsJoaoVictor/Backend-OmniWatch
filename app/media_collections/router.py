@@ -27,11 +27,12 @@ router = APIRouter(prefix="/collections", tags=["collections"])
 
 @router.get("/following", response_model=List[UserCollectionDetailResponse])
 async def list_followed_collections(
+    sort_by: str = Query("recent"),
     db: AsyncSession = Depends(get_db),
     user_id: str = Depends(get_current_user_id)
 ):
     """List all collections followed by current user with watching progress."""
-    collections_data = await get_user_collections(db, user_id)
+    collections_data = await get_user_collections(db, user_id, sort_by=sort_by)
     return Response(
         content=TypeAdapter(List[UserCollectionDetailResponse]).dump_json(collections_data),
         media_type="application/json"

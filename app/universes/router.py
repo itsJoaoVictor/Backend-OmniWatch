@@ -38,11 +38,12 @@ router = APIRouter(prefix="/universes", tags=["universes"])
 
 @router.get("/following", response_model=List[UserUniverseDetailResponse])
 async def list_followed_universes(
+    sort_by: str = Query("recent"),
     db: AsyncSession = Depends(get_db),
     user_id: str = Depends(get_current_user_id),
 ):
     """Lista todos os universos acompanhados pelo usuário logado com métricas de progresso e notas."""
-    universes = await get_user_universes(db, UUID(str(user_id)))
+    universes = await get_user_universes(db, UUID(str(user_id)), sort_by=sort_by)
     return Response(
         content=TypeAdapter(List[UserUniverseDetailResponse]).dump_json(universes),
         media_type="application/json"

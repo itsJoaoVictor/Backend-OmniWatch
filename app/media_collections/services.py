@@ -314,7 +314,7 @@ async def get_collection_status(db: AsyncSession, user_id: str, tmdb_collection_
     }
 
 
-async def get_user_collections(db: AsyncSession, user_id: str) -> List[Dict[str, Any]]:
+async def get_user_collections(db: AsyncSession, user_id: str, sort_by: str = "recent") -> List[Dict[str, Any]]:
     user_uuid = uuid.UUID(str(user_id))
 
     stmt = (
@@ -403,6 +403,11 @@ async def get_user_collections(db: AsyncSession, user_id: str) -> List[Dict[str,
             "items": items_data,
             "created_at": uc.created_at
         })
+
+    if sort_by == "progress_desc":
+        response_list.sort(key=lambda c: (-float(c.get("completion_percentage") or 0.0), (c.get("name") or "").lower()))
+    elif sort_by == "name_asc":
+        response_list.sort(key=lambda c: (c.get("name") or "").lower())
 
     return response_list
 

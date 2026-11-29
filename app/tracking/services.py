@@ -1,7 +1,7 @@
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
-from sqlalchemy.orm import selectinload, load_only, joinedload
-from sqlalchemy import text, update
+from sqlalchemy.orm import selectinload, load_only, joinedload, contains_eager
+from sqlalchemy import text, update, func, case, or_, and_
 from fastapi import BackgroundTasks
 import logging
 import uuid
@@ -178,40 +178,99 @@ def invalidate_user_stats_cache(user_id: str):
     stats_cache.invalidate_prefix(f"stats:{uid_str}")
     schedule_user_stats_recompute(uid_str, debounce_seconds=3.0)
 
-async def get_user_list(db: AsyncSession, user_id: str, status_filter: Optional[str] = None):
-    target_uuid = user_id if isinstance(user_id, uuid.UUID) else uuid.UUID(str(user_id))
-    # Carrega a lista com media em um único JOIN rápido no banco (sub-10ms, eliminando roundtrips)
-    query = (
-        select(UserListItem)
-        .where(UserListItem.user_id == target_uuid)
-        .options(joinedload(UserListItem.media))
-    )
-    if status_filter:
-        statuses = [s.strip() for s in status_filter.split(",") if s.strip()]
-        if len(statuses) == 1:
-            query = query.where(UserListItem.status == statuses[0])
-        elif len(statuses) > 1:
-            query = query.where(UserListItem.status.in_(statuses))
+VALID_MY_LIST_SORTS = {
+    "recent",
+    "rating_desc",
+    "rating_asc",
+    "release_date_desc",
+    "release_date_asc",
+    "title_asc",
+    "title_desc",
+}
 
-    result = await db.execute(query)
-    all_items = result.scalars().unique().all()
-    # Ignora itens órfãos (sem mídia associada), que quebrariam a serialização (HTTP 500)
-    items = [item for item in all_items if item.media is not None]
-    if len(items) != len(all_items):
-        logger.warning(
-            "get_user_list: %d item(ns) sem mídia ignorado(s) para o usuário %s",
-            len(all_items) - len(items), user_id
+
+def _build_my_list_order_by(sort_by: Optional[str]):
+    """Constrói as cláusulas ORDER BY SQL para todas as ordenações suportadas em /my-list."""
+    sort_key = sort_by if sort_by in VALID_MY_LIST_SORTS else "recent"
+
+    if sort_key == "rating_desc":
+        unrated_flag = case(
+            (or_(UserListItem.rating.is_(None), UserListItem.rating <= 0), 1),
+            else_=0,
         )
+        return [
+            unrated_flag.asc(),
+            UserListItem.rating.desc().nullslast(),
+            func.lower(Media.title).asc(),
+            UserListItem.created_at.desc().nullslast(),
+            UserListItem.id.desc(),
+        ]
+    if sort_key == "rating_asc":
+        unrated_flag = case(
+            (or_(UserListItem.rating.is_(None), UserListItem.rating <= 0), 1),
+            else_=0,
+        )
+        return [
+            unrated_flag.asc(),
+            UserListItem.rating.asc().nullslast(),
+            func.lower(Media.title).asc(),
+            UserListItem.created_at.desc().nullslast(),
+            UserListItem.id.desc(),
+        ]
+    if sort_key == "release_date_desc":
+        missing_date_flag = case(
+            (or_(Media.release_date.is_(None), Media.release_date == ""), 1),
+            else_=0,
+        )
+        return [
+            missing_date_flag.asc(),
+            Media.release_date.desc().nullslast(),
+            func.lower(Media.title).asc(),
+            UserListItem.created_at.desc().nullslast(),
+            UserListItem.id.desc(),
+        ]
+    if sort_key == "release_date_asc":
+        missing_date_flag = case(
+            (or_(Media.release_date.is_(None), Media.release_date == ""), 1),
+            else_=0,
+        )
+        return [
+            missing_date_flag.asc(),
+            Media.release_date.asc().nullslast(),
+            func.lower(Media.title).asc(),
+            UserListItem.created_at.desc().nullslast(),
+            UserListItem.id.desc(),
+        ]
+    if sort_key == "title_asc":
+        return [
+            func.lower(Media.title).asc(),
+            UserListItem.created_at.desc().nullslast(),
+            UserListItem.id.desc(),
+        ]
+    if sort_key == "title_desc":
+        return [
+            func.lower(Media.title).desc(),
+            UserListItem.created_at.desc().nullslast(),
+            UserListItem.id.desc(),
+        ]
 
-    # Autocorreção transparente e em tempo real dos status upcoming / plan_to_watch
-    # Atualiza em memória para resposta instantânea e persiste em background sem bloquear o GET
+    # Padrão: "recent" (Recém Adicionados na lista do usuário)
+    return [
+        UserListItem.created_at.desc().nullslast(),
+        UserListItem.id.desc(),
+    ]
+
+
+def _autocorrect_release_statuses(items: list):
+    """Autocorreção transparente de status upcoming / plan_to_watch em memória + persistência em background."""
     from app.core.utils import is_date_released
+
     items_to_persist = []
     for item in items:
         media = item.media
         if not media or not media.release_date:
             continue
-        
+
         if item.status in ["upcoming", "plan_to_watch"]:
             is_released = is_date_released(media.release_date)
             if is_released and item.status == "upcoming":
@@ -223,7 +282,7 @@ async def get_user_list(db: AsyncSession, user_id: str, status_filter: Optional[
 
     if items_to_persist:
         from app.core.database import AsyncSessionLocal
-        from sqlalchemy import update
+
         async def _persist_status_corrections(records):
             try:
                 async with AsyncSessionLocal() as session:
@@ -236,50 +295,300 @@ async def get_user_list(db: AsyncSession, user_id: str, status_filter: Optional[
                     await session.commit()
             except Exception as e:
                 logger.warning(f"Erro ao persistir correções de status em background: {e}")
-        asyncio.create_task(_persist_status_corrections(items_to_persist))
 
-    # Determina o status de "em dia" e próximo episódio APENAS para séries em watching
+        try:
+            asyncio.create_task(_persist_status_corrections(items_to_persist))
+        except RuntimeError:
+            pass
+
+
+async def _enrich_tv_watching_items(db: AsyncSession, items: list):
+    """Determina o status de 'em dia' e próximo episódio APENAS para séries em watching."""
     tv_watching_items = [
-        item for item in items 
+        item for item in items
         if item.media and item.media.media_type == "tv" and item.status == "watching"
     ]
 
-    if tv_watching_items:
-        # Busca o maior episódio assistido por série diretamente no SQL em O(1) tuplas via DISTINCT ON
-        item_ids = [item.id for item in tv_watching_items]
-        prog_stmt = (
-            select(
-                UserEpisodeProgress.user_list_item_id,
-                UserEpisodeProgress.season_number,
-                UserEpisodeProgress.episode_number,
-            )
-            .where(UserEpisodeProgress.user_list_item_id.in_(item_ids))
-            .distinct(UserEpisodeProgress.user_list_item_id)
-            .order_by(
-                UserEpisodeProgress.user_list_item_id,
-                UserEpisodeProgress.season_number.desc(),
-                UserEpisodeProgress.episode_number.desc(),
-            )
-        )
-        prog_result = await db.execute(prog_stmt)
-        prog_map = {row[0]: (row[1], row[2]) for row in prog_result.all()}
+    if not tv_watching_items:
+        return
 
-        tv_watching_tasks = [
-            determine_tv_next_episode_status(
-                item.media.tmdb_id,
-                max_season=prog_map.get(item.id, (0, 0))[0],
-                max_ep=prog_map.get(item.id, (0, 0))[1],
-            )
-            for item in tv_watching_items
-        ]
-        results = await asyncio.gather(*tv_watching_tasks, return_exceptions=True)
-        for item, res in zip(tv_watching_items, results):
-            if isinstance(res, tuple) and len(res) == 2:
-                is_up_to_date, next_ep_dict = res
-                item.is_up_to_date = is_up_to_date
-                item.next_episode = next_ep_dict
+    item_ids = [item.id for item in tv_watching_items]
+    prog_stmt = (
+        select(
+            UserEpisodeProgress.user_list_item_id,
+            UserEpisodeProgress.season_number,
+            UserEpisodeProgress.episode_number,
+        )
+        .where(UserEpisodeProgress.user_list_item_id.in_(item_ids))
+        .distinct(UserEpisodeProgress.user_list_item_id)
+        .order_by(
+            UserEpisodeProgress.user_list_item_id,
+            UserEpisodeProgress.season_number.desc(),
+            UserEpisodeProgress.episode_number.desc(),
+        )
+    )
+    prog_result = await db.execute(prog_stmt)
+    prog_map = {row[0]: (row[1], row[2]) for row in prog_result.all()}
+
+    tv_watching_tasks = [
+        determine_tv_next_episode_status(
+            item.media.tmdb_id,
+            max_season=prog_map.get(item.id, (0, 0))[0],
+            max_ep=prog_map.get(item.id, (0, 0))[1],
+        )
+        for item in tv_watching_items
+    ]
+    results = await asyncio.gather(*tv_watching_tasks, return_exceptions=True)
+    for item, res in zip(tv_watching_items, results):
+        if isinstance(res, tuple) and len(res) == 2:
+            is_up_to_date, next_ep_dict = res
+            item.is_up_to_date = is_up_to_date
+            item.next_episode = next_ep_dict
+
+
+async def get_user_list(
+    db: AsyncSession,
+    user_id: str,
+    status_filter: Optional[str] = None,
+    sort_by: str = "recent",
+):
+    target_uuid = user_id if isinstance(user_id, uuid.UUID) else uuid.UUID(str(user_id))
+    # Carrega a lista com media em um único INNER JOIN ordenado diretamente no SQL
+    query = (
+        select(UserListItem)
+        .join(UserListItem.media)
+        .where(UserListItem.user_id == target_uuid)
+        .options(contains_eager(UserListItem.media))
+    )
+    if status_filter:
+        statuses = [s.strip() for s in status_filter.split(",") if s.strip()]
+        if len(statuses) == 1:
+            query = query.where(UserListItem.status == statuses[0])
+        elif len(statuses) > 1:
+            query = query.where(UserListItem.status.in_(statuses))
+
+    query = query.order_by(*_build_my_list_order_by(sort_by))
+
+    result = await db.execute(query)
+    items = list(result.scalars().unique().all())
+
+    _autocorrect_release_statuses(items)
+    await _enrich_tv_watching_items(db, items)
 
     return items
+
+
+async def get_user_list_paginated(
+    db: AsyncSession,
+    user_id: str,
+    page: int = 1,
+    page_size: int = 24,
+    sort_by: str = "recent",
+    media_type: Optional[str] = None,
+    status_filter: Optional[str] = None,
+    favorites: bool = False,
+    rating_filter: Optional[str] = None,
+    progress_filter: Optional[str] = None,
+    search: Optional[str] = None,
+):
+    target_uuid = user_id if isinstance(user_id, uuid.UUID) else uuid.UUID(str(user_id))
+    page = max(1, page)
+    page_size = max(1, min(page_size, 100))
+    sort_key = sort_by if sort_by in VALID_MY_LIST_SORTS else "recent"
+
+    normalized_media_type = media_type if media_type in ("movie", "tv") else None
+    normalized_status = (
+        status_filter
+        if status_filter in ("plan_to_watch", "watching", "completed", "dropped", "upcoming")
+        else None
+    )
+    normalized_rating = rating_filter if rating_filter in ("rated", "unrated") else None
+    normalized_progress = progress_filter if progress_filter in ("up_to_date", "pending") else None
+    normalized_search = search.strip() if search and search.strip() else None
+
+    # Filtros base (media_type + search) usados para calcular contadores de status da toolbar
+    base_conditions = [UserListItem.user_id == target_uuid]
+    if normalized_media_type:
+        base_conditions.append(Media.media_type == normalized_media_type)
+    if normalized_search:
+        base_conditions.append(Media.title.ilike(f"%{normalized_search}%"))
+
+    # Agregação única em SQL para contadores da toolbar (status + favoritos)
+    counts_stmt = (
+        select(
+            func.count(UserListItem.id).label("all_count"),
+            func.coalesce(func.sum(case((UserListItem.status == "plan_to_watch", 1), else_=0)), 0).label("plan_to_watch"),
+            func.coalesce(func.sum(case((UserListItem.status == "upcoming", 1), else_=0)), 0).label("upcoming"),
+            func.coalesce(func.sum(case((UserListItem.status == "watching", 1), else_=0)), 0).label("watching"),
+            func.coalesce(func.sum(case((UserListItem.status == "completed", 1), else_=0)), 0).label("completed"),
+            func.coalesce(func.sum(case((UserListItem.status == "dropped", 1), else_=0)), 0).label("dropped"),
+            func.coalesce(func.sum(case((UserListItem.is_favorite.is_(True), 1), else_=0)), 0).label("favorites"),
+        )
+        .select_from(UserListItem)
+        .join(UserListItem.media)
+        .where(*base_conditions)
+    )
+    counts_row = (await db.execute(counts_stmt)).one()
+
+    # Sub-contadores (rated/unrated/has_series) respeitando o status ativo (quando houver)
+    sub_conditions = list(base_conditions)
+    if normalized_status:
+        sub_conditions.append(UserListItem.status == normalized_status)
+
+    sub_counts_stmt = (
+        select(
+            func.count(UserListItem.id).label("base_total"),
+            func.coalesce(
+                func.sum(case((and_(UserListItem.rating.isnot(None), UserListItem.rating > 0), 1), else_=0)),
+                0,
+            ).label("rated"),
+            func.coalesce(
+                func.sum(case((or_(UserListItem.rating.is_(None), UserListItem.rating <= 0), 1), else_=0)),
+                0,
+            ).label("unrated"),
+            func.coalesce(
+                func.sum(case((Media.media_type == "tv", 1), else_=0)),
+                0,
+            ).label("tv_count"),
+        )
+        .select_from(UserListItem)
+        .join(UserListItem.media)
+        .where(*sub_conditions)
+    )
+    sub_row = (await db.execute(sub_counts_stmt)).one()
+
+    counts = {
+        "all": int(counts_row.all_count or 0),
+        "plan_to_watch": int(counts_row.plan_to_watch or 0),
+        "upcoming": int(counts_row.upcoming or 0),
+        "watching": int(counts_row.watching or 0),
+        "completed": int(counts_row.completed or 0),
+        "dropped": int(counts_row.dropped or 0),
+        "favorites": int(counts_row.favorites or 0),
+        "base_total": int(sub_row.base_total or 0),
+        "rated": int(sub_row.rated or 0),
+        "unrated": int(sub_row.unrated or 0),
+        "up_to_date": 0,
+        "pending": 0,
+        "has_series": int(sub_row.tv_count or 0) > 0,
+    }
+
+    # Condições completas da consulta de itens
+    item_conditions = list(sub_conditions)
+    if favorites:
+        item_conditions.append(UserListItem.is_favorite.is_(True))
+    if normalized_rating == "rated":
+        item_conditions.append(and_(UserListItem.rating.isnot(None), UserListItem.rating > 0))
+    elif normalized_rating == "unrated":
+        item_conditions.append(or_(UserListItem.rating.is_(None), UserListItem.rating <= 0))
+
+    order_clauses = _build_my_list_order_by(sort_key)
+
+    # Caso B: filtro de progresso de séries ('up_to_date' ou 'pending') depende do cálculo dinâmico de próximo episódio
+    if normalized_progress in ("up_to_date", "pending"):
+        tv_conditions = list(item_conditions)
+        if not normalized_media_type:
+            tv_conditions.append(Media.media_type == "tv")
+        elif normalized_media_type != "tv":
+            return {
+                "items": [],
+                "total": 0,
+                "page": page,
+                "page_size": page_size,
+                "total_pages": 0,
+                "has_more": False,
+                "sort_by": sort_key,
+                "counts": counts,
+            }
+
+        all_tv_stmt = (
+            select(UserListItem)
+            .join(UserListItem.media)
+            .where(*tv_conditions)
+            .options(contains_eager(UserListItem.media))
+            .order_by(*order_clauses)
+        )
+        all_tv_items = list((await db.execute(all_tv_stmt)).scalars().unique().all())
+        await _enrich_tv_watching_items(db, all_tv_items)
+
+        counts["up_to_date"] = sum(1 for it in all_tv_items if it.is_up_to_date is True)
+        counts["pending"] = sum(1 for it in all_tv_items if it.is_up_to_date is False)
+
+        if normalized_progress == "up_to_date":
+            filtered_items = [it for it in all_tv_items if it.is_up_to_date is True]
+        else:
+            filtered_items = [it for it in all_tv_items if it.is_up_to_date is False]
+
+        total = len(filtered_items)
+        offset = (page - 1) * page_size
+        page_items = filtered_items[offset : offset + page_size]
+        total_pages = math.ceil(total / page_size) if total > 0 else 0
+        return {
+            "items": page_items,
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+            "total_pages": total_pages,
+            "has_more": (offset + len(page_items)) < total,
+            "sort_by": sort_key,
+            "counts": counts,
+        }
+
+    # Caso A: paginação 100% em SQL com LIMIT/OFFSET
+    total_stmt = (
+        select(func.count(UserListItem.id))
+        .select_from(UserListItem)
+        .join(UserListItem.media)
+        .where(*item_conditions)
+    )
+    total = int((await db.execute(total_stmt)).scalar() or 0)
+
+    offset = (page - 1) * page_size
+    items_stmt = (
+        select(UserListItem)
+        .join(UserListItem.media)
+        .where(*item_conditions)
+        .options(contains_eager(UserListItem.media))
+        .order_by(*order_clauses)
+        .offset(offset)
+        .limit(page_size)
+    )
+    page_items = list((await db.execute(items_stmt)).scalars().unique().all())
+
+    _autocorrect_release_statuses(page_items)
+    await _enrich_tv_watching_items(db, page_items)
+
+    # Quando o usuário está na aba 'watching' e há séries, calcula contadores de 'Em dia' / 'Novos eps'
+    if normalized_status == "watching" and counts["has_series"]:
+        watching_tv_in_page = [
+            it for it in page_items if it.media and it.media.media_type == "tv"
+        ]
+        if page == 1 and len(watching_tv_in_page) == int(sub_row.tv_count or 0):
+            counts["up_to_date"] = sum(1 for it in watching_tv_in_page if it.is_up_to_date is True)
+            counts["pending"] = sum(1 for it in watching_tv_in_page if it.is_up_to_date is False)
+        elif page == 1:
+            tv_watch_stmt = (
+                select(UserListItem)
+                .join(UserListItem.media)
+                .where(*sub_conditions, Media.media_type == "tv")
+                .options(contains_eager(UserListItem.media))
+            )
+            all_watching_tv = list((await db.execute(tv_watch_stmt)).scalars().unique().all())
+            await _enrich_tv_watching_items(db, all_watching_tv)
+            counts["up_to_date"] = sum(1 for it in all_watching_tv if it.is_up_to_date is True)
+            counts["pending"] = sum(1 for it in all_watching_tv if it.is_up_to_date is False)
+
+    total_pages = math.ceil(total / page_size) if total > 0 else 0
+    return {
+        "items": page_items,
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "total_pages": total_pages,
+        "has_more": (offset + len(page_items)) < total,
+        "sort_by": sort_key,
+        "counts": counts,
+    }
 
 async def _accept_pending_friend_recommendations(
     db: AsyncSession,
