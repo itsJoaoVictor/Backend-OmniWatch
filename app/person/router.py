@@ -8,7 +8,7 @@ from app.core.security import decode_token
 from app.users.models import User
 from app.media.models import Media
 from app.tracking.models import UserListItem
-from app.recommendation.service import get_active_dismissed_tmdb_ids
+from app.recommendation.service import get_hidden_tmdb_ids
 from app.person.schemas import PersonDetailsResponse, PersonDiscoverResponse
 from app.person.services import fetch_person_details, compute_person_discover_suggestions
 
@@ -42,7 +42,7 @@ async def _get_user_watched_or_dismissed_ids(db: AsyncSession, user_id: str) -> 
         )
         result = await db.execute(stmt)
         watched = set(result.scalars().all())
-        dismissed = await get_active_dismissed_tmdb_ids(db, user_id)
+        dismissed = await get_hidden_tmdb_ids(db, user_id)
         return watched.union(dismissed)
     except Exception:
         return set()

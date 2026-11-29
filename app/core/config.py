@@ -34,4 +34,10 @@ class Settings:
     OPENAI_MODEL_Embedding: str = os.getenv("OPENAI_MODEL_Embedding", "qwen/qwen3-embedding-8b")
     EMBEDDING_DIM: int = int(os.getenv("EMBEDDING_DIM", "4096"))
 
+    # Sincronização de ocultos (Universos <-> Recomendações) e penalidade consciente de tier
+    HIDDEN_SYNC_ENABLED: bool = os.getenv("HIDDEN_SYNC_ENABLED", "True").lower() in ("true", "1", "t")
+    TIER_AWARE_PENALTY_ENABLED: bool = os.getenv("TIER_AWARE_PENALTY_ENABLED", "True").lower() in ("true", "1", "t")
+    FORMAT_AVERSION_MIN_COUNT: int = int(os.getenv("FORMAT_AVERSION_MIN_COUNT", "3"))
+    FORMAT_AVERSION_PENALTY: float = float(os.getenv("FORMAT_AVERSION_PENALTY", "8.0"))
+
 settings = Settings()

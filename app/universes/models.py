@@ -1,5 +1,5 @@
 import uuid
-from sqlalchemy import Column, String, DateTime, Integer, Boolean, ForeignKey, UniqueConstraint, func, JSON
+from sqlalchemy import Column, String, DateTime, Integer, Boolean, ForeignKey, UniqueConstraint, Index, func, JSON
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import relationship
 from app.core.database import Base
@@ -111,6 +111,7 @@ class UserUniverseIgnoredItem(Base):
     universe_id = Column(UUID(as_uuid=True), ForeignKey("universes.id", ondelete="CASCADE"), nullable=False, index=True)
     tmdb_id = Column(Integer, nullable=False, index=True)
     media_type = Column(String, nullable=False, default="movie", index=True)
+    origin = Column(String, nullable=False, default="universe", server_default="universe")
     created_at = Column(DateTime(timezone=True), server_default=func.now())
 
     user = relationship("User")
@@ -118,5 +119,6 @@ class UserUniverseIgnoredItem(Base):
 
     __table_args__ = (
         UniqueConstraint("user_id", "universe_id", "tmdb_id", "media_type", name="uq_user_universe_ignored_item"),
+        Index("ix_uuii_user_tmdb", "user_id", "media_type", "tmdb_id"),
     )
 

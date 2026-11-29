@@ -4,12 +4,21 @@ import logging
 import uuid
 from datetime import datetime, timezone, timedelta
 from typing import Any, Dict, List, Optional, Set, Tuple
+import numpy as np
+from sqlalchemy import and_, delete, or_
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.future import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
+from app.core.config import settings
 from app.core.database import AsyncSessionLocal
 from app.core.cache import recommendations_seen_cache
+from app.recommendation.content_tier import (
+    _extract_base_franchise_title,
+    classify_content,
+    is_tv_recap_compilation,
+)
 from app.recommendation.models import UserRecommendation, UserDismissedRecommendation
 from app.recommendation.orchestrator import (
     get_personalized_recommendations,
@@ -753,8 +762,9 @@ async def dismiss_recommendation(
 ) -> UserDismissedRecommendation:
     """
     Registra uma obra como dispensada ('Não tenho interesse') com Snooze de 6 a 12 meses.
-    Tenta capturar o embedding da obra para proteção semântica fina e ejeta
-    a obra imediatamente do carrossel do usuário.
+    Tenta capturar o embedding da obra para proteção semântica fina, propaga a exclusão
+    (write-through permanente com origin='recommendation') para universos seguidos que
+    contenham a obra e ejeta a obra imediatamente do carrossel do usuário.
     """
     u_uuid = _parse_uuid(user_id)
     now = datetime.now(timezone.utc)
@@ -810,24 +820,70 @@ async def dismiss_recommendation(
         )
         db.add(dismissed)
 
+    # 2.1 Write-through para universos seguidos que contêm esta obra (ON CONFLICT DO NOTHING preserva origin='universe')
+    hidden_in_universes: List[str] = []
+    if settings.HIDDEN_SYNC_ENABLED:
+        try:
+            from app.universes.models import Universe, UniverseItem, UserUniverse, UserUniverseIgnoredItem
+            u_stmt = (
+                select(Universe.id, Universe.name)
+                .join(UniverseItem, UniverseItem.universe_id == Universe.id)
+                .join(UserUniverse, UserUniverse.universe_id == Universe.id)
+                .where(
+                    UserUniverse.user_id == u_uuid,
+                    UniverseItem.tmdb_id == tmdb_id,
+                    UniverseItem.media_type == media_type,
+                )
+            )
+            u_res = await db.execute(u_stmt)
+            matched_universes = u_res.all()
+            if matched_universes:
+                values_to_insert = [
+                    {
+                        "id": uuid.uuid4(),
+                        "user_id": u_uuid,
+                        "universe_id": uid,
+                        "tmdb_id": tmdb_id,
+                        "media_type": media_type,
+                        "origin": "recommendation",
+                    }
+                    for uid, _ in matched_universes
+                ]
+                ins_stmt = (
+                    pg_insert(UserUniverseIgnoredItem)
+                    .values(values_to_insert)
+                    .on_conflict_do_nothing(constraint="uq_user_universe_ignored_item")
+                )
+                await db.execute(ins_stmt)
+                seen_names: Set[str] = set()
+                for _, uname in matched_universes:
+                    if uname and uname not in seen_names:
+                        seen_names.add(uname)
+                        hidden_in_universes.append(uname)
+        except Exception as e:
+            logger.warning(f"[RECS-SERVICE] Falha ao propagar dismiss para universos de {user_id}: {e}")
+
     await db.commit()
     await db.refresh(dismissed)
+    setattr(dismissed, "_hidden_in_universes", hidden_in_universes)
 
     # 3. Ejetar imediatamente dos carrosséis salvos com chave canônica (media_type, tmdb_id)
     await eject_media_from_user_recommendations(db, user_id, tmdb_id, media_type=media_type)
+    recommendations_seen_cache.delete_prefix(str(user_id))
 
     logger.info(f"[RECS-SERVICE] Obra {media_type} tmdb_id={tmdb_id} dispensada pelo usuário {user_id} com snooze até {expires_at}.")
     return dismissed
 
-async def undismiss_recommendation(
+async def undismiss_recommendation_detailed(
     db: AsyncSession,
     user_id: str,
     tmdb_id: int,
     media_type: Optional[str] = None,
-) -> bool:
+) -> Dict[str, Any]:
     """
-    Remove uma obra da lista de dispensadas, permitindo que ela volte a ser
-    recomendada no futuro caso o perfil do usuário tenha afinidade.
+    Remove uma obra da lista de dispensadas, remove ignorados automáticos com
+    origin='recommendation' (preservando origin='universe') e, se aplicável,
+    re-adiciona a obra à biblioteca caso o universo seguido tenha auto_add=True.
     """
     u_uuid = _parse_uuid(user_id)
     stmt = select(UserDismissedRecommendation).where(
@@ -840,15 +896,157 @@ async def undismiss_recommendation(
     res = await db.execute(stmt)
     records = res.scalars().all()
     if not records:
-        return False
+        return {"restored": False, "restored_universes": [], "added_to_library": False}
 
+    restored_types = {getattr(r, "media_type", None) or (media_type or "movie") for r in records}
     for r in records:
         await db.delete(r)
 
+    restored_universes: List[str] = []
+    added_to_library = False
+
+    if settings.HIDDEN_SYNC_ENABLED:
+        try:
+            from app.universes.models import Universe, UniverseItem, UserUniverse, UserUniverseIgnoredItem
+            from app.media.models import Media
+            from app.tracking.models import UserListItem
+            from app.core.utils import is_date_released
+            from app.tracking.services import invalidate_user_stats_cache
+
+            ign_stmt = (
+                select(UserUniverseIgnoredItem, Universe, UserUniverse)
+                .join(Universe, Universe.id == UserUniverseIgnoredItem.universe_id)
+                .outerjoin(
+                    UserUniverse,
+                    and_(UserUniverse.universe_id == Universe.id, UserUniverse.user_id == u_uuid),
+                )
+                .where(
+                    UserUniverseIgnoredItem.user_id == u_uuid,
+                    UserUniverseIgnoredItem.tmdb_id == tmdb_id,
+                    UserUniverseIgnoredItem.origin == "recommendation",
+                )
+            )
+            if media_type:
+                ign_stmt = ign_stmt.where(UserUniverseIgnoredItem.media_type == media_type)
+
+            ign_res = await db.execute(ign_stmt)
+            ign_rows = ign_res.all()
+
+            seen_univ_names: Set[str] = set()
+            auto_add_types: Dict[str, uuid.UUID] = {}
+            for ign_row, univ, user_univ in ign_rows:
+                await db.delete(ign_row)
+                if user_univ is not None and univ and univ.name and univ.name not in seen_univ_names:
+                    seen_univ_names.add(univ.name)
+                    restored_universes.append(univ.name)
+                if user_univ is not None and user_univ.auto_add:
+                    mtype_key = ign_row.media_type or media_type or "movie"
+                    if mtype_key not in auto_add_types:
+                        auto_add_types[mtype_key] = univ.id
+
+            await db.flush()
+
+            for mtype_key, univ_id in auto_add_types.items():
+                # Não auto-adiciona se ainda restar algum ignore manual ('universe') em outro universo
+                rem_stmt = select(UserUniverseIgnoredItem.id).where(
+                    UserUniverseIgnoredItem.user_id == u_uuid,
+                    UserUniverseIgnoredItem.tmdb_id == tmdb_id,
+                    UserUniverseIgnoredItem.media_type == mtype_key,
+                    UserUniverseIgnoredItem.origin == "universe",
+                )
+                rem_res = await db.execute(rem_stmt)
+                if rem_res.scalars().first() is not None:
+                    continue
+
+                # Verifica se já existe na biblioteca do usuário
+                existing_li_stmt = (
+                    select(UserListItem.id)
+                    .join(Media, UserListItem.media_id == Media.id)
+                    .where(
+                        UserListItem.user_id == u_uuid,
+                        Media.tmdb_id == tmdb_id,
+                        Media.media_type == mtype_key,
+                    )
+                )
+                existing_li_res = await db.execute(existing_li_stmt)
+                if existing_li_res.scalars().first() is not None:
+                    continue
+
+                # Busca Media existente ou cria a partir do UniverseItem
+                m_stmt = select(Media).where(Media.tmdb_id == tmdb_id, Media.media_type == mtype_key)
+                m_res = await db.execute(m_stmt)
+                media_obj = m_res.scalars().first()
+                if not media_obj:
+                    ui_stmt = select(UniverseItem, Universe).join(Universe, Universe.id == UniverseItem.universe_id).where(
+                        UniverseItem.universe_id == univ_id,
+                        UniverseItem.tmdb_id == tmdb_id,
+                        UniverseItem.media_type == mtype_key,
+                    )
+                    ui_res = await db.execute(ui_stmt)
+                    ui_row = ui_res.first()
+                    if ui_row:
+                        ui_obj, u_obj = ui_row
+                        media_obj = Media(
+                            tmdb_id=ui_obj.tmdb_id,
+                            media_type=ui_obj.media_type,
+                            title=ui_obj.title,
+                            poster_path=ui_obj.poster_path,
+                            backdrop_path=ui_obj.backdrop_path,
+                            release_date=ui_obj.release_date,
+                            collection_name=ui_obj.collection_name,
+                            universe_key=u_obj.universe_key,
+                            universe_name=u_obj.name,
+                        )
+                        fmt, tier = classify_content(media_obj)
+                        media_obj.content_format = fmt
+                        media_obj.content_tier = tier
+                        db.add(media_obj)
+                        await db.flush()
+
+                if media_obj:
+                    is_rel = is_date_released(media_obj.release_date)
+                    final_status = "plan_to_watch" if is_rel else "upcoming"
+                    db.add(
+                        UserListItem(
+                            user_id=u_uuid,
+                            media_id=media_obj.id,
+                            status=final_status,
+                        )
+                    )
+                    added_to_library = True
+        except Exception as e:
+            logger.warning(f"[RECS-SERVICE] Falha ao sincronizar restauração com universos de {user_id}: {e}")
+
     await db.commit()
+    if added_to_library:
+        try:
+            from app.tracking.services import invalidate_user_stats_cache
+            invalidate_user_stats_cache(str(user_id))
+        except Exception:
+            pass
+
+    await mark_user_recommendations_stale(db, str(user_id))
     recommendations_seen_cache.delete_prefix(str(user_id))
-    logger.info(f"[RECS-SERVICE] Obra {media_type or ''} tmdb_id={tmdb_id} restaurada da lista de dispensadas para usuário {user_id}.")
-    return True
+    logger.info(
+        f"[RECS-SERVICE] Obra {media_type or ','.join(sorted(restored_types))} tmdb_id={tmdb_id} "
+        f"restaurada para usuário {user_id} (universos={restored_universes}, library={added_to_library})."
+    )
+    return {
+        "restored": True,
+        "restored_universes": restored_universes,
+        "added_to_library": added_to_library,
+    }
+
+
+async def undismiss_recommendation(
+    db: AsyncSession,
+    user_id: str,
+    tmdb_id: int,
+    media_type: Optional[str] = None,
+) -> bool:
+    """Compatibilidade retroativa: restaura a recomendação e retorna True/False."""
+    res = await undismiss_recommendation_detailed(db, user_id, tmdb_id, media_type=media_type)
+    return bool(res.get("restored"))
 
 async def get_active_dismissed_media_keys(
     db: AsyncSession,
@@ -870,6 +1068,64 @@ async def get_active_dismissed_media_keys(
     except Exception as e:
         logger.error(f"[RECS-SERVICE] Erro ao buscar chaves dispensadas para {user_id}: {e}")
         return set()
+
+async def get_universe_ignored_media_keys(
+    db: AsyncSession,
+    user_id: str,
+) -> Set[Tuple[str, int]]:
+    """
+    Retorna o conjunto de chaves canônicas (media_type, tmdb_id) ocultadas pelo usuário
+    em qualquer universo (via índice ix_uuii_user_tmdb).
+    """
+    try:
+        from app.universes.models import UserUniverseIgnoredItem
+        u_uuid = _parse_uuid(user_id)
+        stmt = (
+            select(UserUniverseIgnoredItem.media_type, UserUniverseIgnoredItem.tmdb_id)
+            .where(UserUniverseIgnoredItem.user_id == u_uuid)
+            .distinct()
+        )
+        res = await db.execute(stmt)
+        return {(row[0] or "movie", row[1]) for row in res.all()}
+    except Exception as e:
+        logger.error(f"[RECS-SERVICE] Erro ao buscar ocultos de universos para {user_id}: {e}")
+        return set()
+
+
+async def get_hidden_media_keys(
+    db: AsyncSession,
+    user_id: str,
+) -> Set[Tuple[str, int]]:
+    """
+    Retorna a união (com cache TTL) de:
+    - Recomendações dispensadas ativas (snooze vigente)
+    - Obras ocultadas em qualquer universo (quando HIDDEN_SYNC_ENABLED=True)
+    Usa prefixo '{user_id}:hidden_keys' para invalidação automática via delete_prefix(str(user_id)).
+    """
+    cache_key = f"{str(user_id)}:hidden_keys"
+    cached_val, is_stale = recommendations_seen_cache.get_with_status(cache_key)
+    if not is_stale and cached_val is not None:
+        return set(cached_val)
+
+    active_dismissed = await get_active_dismissed_media_keys(db, user_id)
+    if settings.HIDDEN_SYNC_ENABLED:
+        univ_ignored = await get_universe_ignored_media_keys(db, user_id)
+        hidden = active_dismissed | univ_ignored
+    else:
+        hidden = active_dismissed
+
+    recommendations_seen_cache.set(cache_key, hidden)
+    return set(hidden)
+
+
+async def get_hidden_tmdb_ids(
+    db: AsyncSession,
+    user_id: str,
+) -> Set[int]:
+    """Retorna os tmdb_ids ocultos (união de recomendações dispensadas e universos)."""
+    keys = await get_hidden_media_keys(db, user_id)
+    return {k[1] for k in keys}
+
 
 async def get_active_dismissed_tmdb_ids(
     db: AsyncSession,
@@ -899,20 +1155,68 @@ async def get_user_dismissed_records(
     res = await db.execute(stmt)
     return list(res.scalars().all())
 
+
+MAX_PENALTY_SNAPSHOTS = 200
+
+
 async def build_enriched_dismissed_snapshots(
     db: AsyncSession,
     dismissed_records: List[UserDismissedRecommendation],
+    user_id: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """
-    Constrói snapshots em memória dos itens dispensados enriquecidos com keywords e título
-    da tabela Media, permitindo que a Camada 2 diferencie recaps/compilações e franquias.
+    Constrói snapshots em memória dos itens dispensados (e core ocultos em universos)
+    enriquecidos com metadados, content_format e content_tier da tabela Media em 1 query batch.
     """
-    if not dismissed_records:
+    recs_list = list(dismissed_records or [])[:MAX_PENALTY_SNAPSHOTS]
+    rec_pairs: Set[Tuple[str, int]] = {
+        ((getattr(r, "media_type", "movie") or "movie"), getattr(r, "tmdb_id", None))
+        for r in recs_list
+        if getattr(r, "tmdb_id", None)
+    }
+
+    univ_ignored_rows: List[Tuple[str, int, Any]] = []
+    if user_id and settings.TIER_AWARE_PENALTY_ENABLED and len(recs_list) < MAX_PENALTY_SNAPSHOTS:
+        try:
+            from app.universes.models import UserUniverseIgnoredItem
+            u_uuid = _parse_uuid(user_id)
+            remaining_cap = MAX_PENALTY_SNAPSHOTS - len(recs_list)
+            ign_res = await db.execute(
+                select(
+                    UserUniverseIgnoredItem.media_type,
+                    UserUniverseIgnoredItem.tmdb_id,
+                    UserUniverseIgnoredItem.created_at,
+                )
+                .where(
+                    UserUniverseIgnoredItem.user_id == u_uuid,
+                    UserUniverseIgnoredItem.origin == "universe",
+                )
+                .order_by(UserUniverseIgnoredItem.created_at.desc())
+                .limit(remaining_cap * 2)
+            )
+            seen_u_pairs: Set[Tuple[str, int]] = set(rec_pairs)
+            for mtype, tid, created_at in ign_res.all():
+                pair = (mtype or "movie", tid)
+                if tid and pair not in seen_u_pairs:
+                    seen_u_pairs.add(pair)
+                    univ_ignored_rows.append((pair[0], tid, created_at))
+                    if len(univ_ignored_rows) >= remaining_cap:
+                        break
+        except Exception as e:
+            logger.warning(f"[RECS-SERVICE] Falha ao carregar ocultos de universo para snapshot de {user_id}: {e}")
+
+    if not recs_list and not univ_ignored_rows:
         return []
+
     media_meta_map: Dict[Tuple[str, int], Dict[str, Any]] = {}
     try:
         from app.media.models import Media as MediaModel
-        tids = [r.tmdb_id for r in dismissed_records if getattr(r, "tmdb_id", None)]
+        tids = list(
+            {
+                *(getattr(r, "tmdb_id", None) for r in recs_list if getattr(r, "tmdb_id", None)),
+                *(tid for _, tid, _ in univ_ignored_rows),
+            }
+        )
         if tids:
             res = await db.execute(
                 select(
@@ -920,31 +1224,384 @@ async def build_enriched_dismissed_snapshots(
                     MediaModel.tmdb_id,
                     MediaModel.title,
                     MediaModel.keywords,
+                    MediaModel.genres,
+                    MediaModel.runtime,
+                    MediaModel.content_tier,
+                    MediaModel.content_format,
+                    MediaModel.universe_key,
+                    MediaModel.collection_tmdb_id,
+                    MediaModel.embedding,
                 ).where(MediaModel.tmdb_id.in_(tids))
             )
-            for mtype, tid, mtitle, mkws in res.all():
+            for (
+                mtype,
+                tid,
+                mtitle,
+                mkws,
+                mgenres,
+                mruntime,
+                mtier,
+                mfmt,
+                muniv,
+                mcol,
+                memb,
+            ) in res.all():
+                resolved_fmt, resolved_tier = (mfmt, mtier) if (mfmt and mtier) else classify_content(
+                    {
+                        "media_type": mtype or "movie",
+                        "title": mtitle,
+                        "keywords_list": mkws or [],
+                        "genres": mgenres or [],
+                        "runtime": mruntime or 0,
+                        "universe_key": muniv,
+                        "collection_tmdb_id": mcol,
+                    }
+                )
                 media_meta_map[(mtype or "movie", tid)] = {
                     "title": mtitle,
                     "keywords_list": mkws or [],
+                    "genres": mgenres or [],
+                    "runtime": mruntime or 0,
+                    "content_tier": resolved_tier,
+                    "content_format": resolved_fmt,
+                    "universe_key": muniv,
+                    "collection_tmdb_id": mcol,
+                    "embedding": memb,
                 }
     except Exception:
         pass
 
     snapshots: List[Dict[str, Any]] = []
-    for r in dismissed_records:
+    for r in recs_list:
         mtype = getattr(r, "media_type", "movie") or "movie"
         tid = getattr(r, "tmdb_id", None)
         meta = media_meta_map.get((mtype, tid), {})
+        item_title = getattr(r, "title", None) or meta.get("title") or ""
+        if meta.get("content_tier") and meta.get("content_format"):
+            c_fmt, c_tier = meta["content_format"], meta["content_tier"]
+        else:
+            c_fmt, c_tier = classify_content(
+                {
+                    "media_type": mtype,
+                    "title": item_title,
+                    "keywords_list": meta.get("keywords_list", []),
+                    "genres": meta.get("genres", []),
+                    "runtime": meta.get("runtime", 0),
+                    "universe_key": meta.get("universe_key"),
+                    "collection_tmdb_id": meta.get("collection_tmdb_id"),
+                }
+            )
         snapshots.append({
             "tmdb_id": tid,
             "media_type": mtype,
-            "title": getattr(r, "title", None) or meta.get("title") or "",
+            "title": item_title,
             "keywords_list": meta.get("keywords_list", []),
-            "embedding": getattr(r, "embedding", None),
+            "genres": meta.get("genres", []),
+            "runtime": meta.get("runtime", 0),
+            "embedding": getattr(r, "embedding", None) or meta.get("embedding"),
             "expires_at": getattr(r, "expires_at", None),
             "created_at": getattr(r, "created_at", None),
+            "source": "recs",
+            "content_tier": c_tier,
+            "content_format": c_fmt,
         })
-    return snapshots
+
+    for mtype, tid, created_at in univ_ignored_rows:
+        meta = media_meta_map.get((mtype, tid))
+        if not meta:
+            continue
+        c_tier = meta.get("content_tier") or "core"
+        c_fmt = meta.get("content_format") or ("series" if mtype == "tv" else "feature")
+        # Oculto no universo só afeta gosto quando é 'core' e possui embedding/título
+        if c_tier != "core":
+            continue
+        snapshots.append({
+            "tmdb_id": tid,
+            "media_type": mtype,
+            "title": meta.get("title") or "",
+            "keywords_list": meta.get("keywords_list", []),
+            "genres": meta.get("genres", []),
+            "runtime": meta.get("runtime", 0),
+            "embedding": meta.get("embedding"),
+            "expires_at": None,
+            "created_at": created_at,
+            "source": "universe",
+            "content_tier": c_tier,
+            "content_format": c_fmt,
+        })
+
+    return snapshots[:MAX_PENALTY_SNAPSHOTS]
+
+
+def _compute_time_factor(expires_at: Any, created_at: Any, now: datetime) -> float:
+    if expires_at and created_at:
+        try:
+            total_duration = (expires_at - created_at).total_seconds() or 1.0
+            remaining = (expires_at - now).total_seconds()
+            return max(0.2, min(1.0, remaining / total_duration))
+        except Exception:
+            return 1.0
+    return 1.0
+
+
+def _normalize_emb_f32(vec: Any) -> Optional[np.ndarray]:
+    if not vec:
+        return None
+    try:
+        arr = np.asarray(vec, dtype=np.float32)
+        if arr.ndim != 1 or arr.size == 0:
+            return None
+        norm = float(np.linalg.norm(arr))
+        if norm <= 0.0:
+            return None
+        return arr / norm
+    except Exception:
+        return None
+
+
+class DismissPenaltyContext:
+    """
+    Contexto pré-computado de penalidades de dismiss para um usuário (O(U + D*A) 1x por rodada),
+    permitindo avaliar cada candidato em O(1) de franquia + matvec BLAS vetorizado (O(D)).
+    """
+
+    def __init__(
+        self,
+        dismissed_records: Optional[List[Any]],
+        user_items: Optional[List[Dict[str, Any]]] = None,
+        now: Optional[datetime] = None,
+    ):
+        self.now = now or datetime.now(timezone.utc)
+        self.tier_aware = bool(settings.TIER_AWARE_PENALTY_ENABLED)
+        self.seen_series_titles: Set[str] = set()
+        self.franchise_lookup: Dict[str, List[Tuple[bool, float, float]]] = {}
+        self.format_penalty: Dict[str, float] = {}
+        self.semantic_matrix: Optional[np.ndarray] = None
+        self.semantic_time_factors: Optional[np.ndarray] = None
+        self.semantic_source_mults: Optional[np.ndarray] = None
+        self.semantic_base_titles: Optional[np.ndarray] = None
+        self._has_any_penalty_rules: bool = False
+
+        records = list(dismissed_records or [])[:MAX_PENALTY_SNAPSHOTS]
+        if not records:
+            return
+
+        # 1. Pré-processa âncoras positivas e positivos por formato satélite (O(U))
+        loved_base_titles: Set[str] = set()
+        loved_tv_base_titles: Set[str] = set()
+        anchor_vecs: List[np.ndarray] = []
+        anchor_dim: Optional[int] = None
+        positives_by_format: Dict[str, int] = {}
+
+        for u_it in (user_items or []):
+            u_title = str(u_it.get("title") or "")
+            u_base = _extract_base_franchise_title(u_title)
+            u_mtype = u_it.get("media_type", "movie")
+            if u_mtype == "tv" and u_base:
+                self.seen_series_titles.add(u_base)
+
+            rating_val = float(u_it.get("rating") or 0.0)
+            is_fav = bool(u_it.get("is_favorite"))
+            is_pos = (
+                is_fav
+                or rating_val >= 4.0
+                or int(u_it.get("rewatch_count") or 0) >= 1
+                or int(u_it.get("ep_rewatches") or 0) >= 1
+            )
+            if is_pos:
+                if u_base:
+                    loved_base_titles.add(u_base)
+                    if u_mtype == "tv":
+                        loved_tv_base_titles.add(u_base)
+                a_vec = _normalize_emb_f32(u_it.get("embedding"))
+                if a_vec is not None:
+                    if anchor_dim is None:
+                        anchor_dim = int(a_vec.shape[0])
+                    if a_vec.shape[0] == anchor_dim:
+                        anchor_vecs.append(a_vec)
+
+            if self.tier_aware and (is_fav or rating_val >= 3.5):
+                u_fmt = u_it.get("content_format")
+                u_tier = u_it.get("content_tier")
+                if not u_fmt or not u_tier:
+                    m_obj = u_it.get("media_obj")
+                    u_fmt, u_tier = classify_content(m_obj or u_it, self.seen_series_titles)
+                if u_tier == "satellite" and u_fmt:
+                    positives_by_format[u_fmt] = positives_by_format.get(u_fmt, 0) + 1
+
+        anchor_matrix: Optional[np.ndarray] = (
+            np.vstack(anchor_vecs) if anchor_vecs else None
+        )
+
+        # 2. Pré-processa snapshots de dismiss (O(D))
+        format_dismiss_tfs: Dict[str, List[float]] = {}
+        sem_vecs: List[np.ndarray] = []
+        sem_tfs: List[float] = []
+        sem_mults: List[float] = []
+        sem_bases: List[str] = []
+        sem_dim: Optional[int] = None
+
+        for item in records:
+            if isinstance(item, dict):
+                item_emb = item.get("embedding")
+                expires_at = item.get("expires_at")
+                created_at = item.get("created_at")
+                item_title = str(item.get("title") or "")
+                item_mtype = item.get("media_type", "movie") or "movie"
+                item_kws = item.get("keywords_list") or item.get("keywords") or []
+                item_source = item.get("source") or "recs"
+                item_tier = item.get("content_tier")
+                item_fmt = item.get("content_format")
+                item_genres = item.get("genres") or []
+                item_runtime = item.get("runtime") or 0
+                item_univ = item.get("universe_key")
+                item_col = item.get("collection_tmdb_id")
+            else:
+                try:
+                    item_emb = getattr(item, "embedding", None)
+                    expires_at = getattr(item, "expires_at", None)
+                    created_at = getattr(item, "created_at", None)
+                    item_title = str(getattr(item, "title", "") or "")
+                    item_mtype = getattr(item, "media_type", "movie") or "movie"
+                    item_kws = getattr(item, "keywords_list", None) or []
+                    item_source = getattr(item, "source", None) or "recs"
+                    item_tier = getattr(item, "content_tier", None)
+                    item_fmt = getattr(item, "content_format", None)
+                    item_genres = getattr(item, "genres", None) or []
+                    item_runtime = getattr(item, "runtime", None) or 0
+                    item_univ = getattr(item, "universe_key", None)
+                    item_col = getattr(item, "collection_tmdb_id", None)
+                except Exception:
+                    continue
+
+            if not self.tier_aware and item_source == "universe":
+                continue
+
+            item_dict = {
+                "media_type": item_mtype,
+                "title": item_title,
+                "keywords_list": item_kws,
+                "genres": item_genres,
+                "runtime": item_runtime,
+                "universe_key": item_univ,
+                "collection_tmdb_id": item_col,
+            }
+
+            if is_tv_recap_compilation(item_dict, self.seen_series_titles):
+                continue
+
+            time_factor = _compute_time_factor(expires_at, created_at, self.now)
+
+            if self.tier_aware:
+                if not item_tier or not item_fmt:
+                    item_fmt, item_tier = classify_content(item_dict, self.seen_series_titles)
+                if item_tier == "satellite":
+                    if item_source == "recs" and item_fmt:
+                        format_dismiss_tfs.setdefault(item_fmt, []).append(time_factor)
+                    continue
+
+            source_mult = 0.5 if (self.tier_aware and item_source == "universe") else 1.0
+            dismissed_base_title = _extract_base_franchise_title(item_title)
+
+            has_positive_anchor = False
+            has_loved_same_franchise_tv = False
+            if dismissed_base_title and dismissed_base_title in loved_base_titles:
+                has_positive_anchor = True
+                has_loved_same_franchise_tv = dismissed_base_title in loved_tv_base_titles
+
+            norm_item_vec = _normalize_emb_f32(item_emb)
+            if not has_positive_anchor and norm_item_vec is not None and anchor_matrix is not None:
+                if norm_item_vec.shape[0] == anchor_matrix.shape[1]:
+                    sims = np.clip(anchor_matrix @ norm_item_vec, 0.0, 1.0)
+                    if bool(np.any(sims >= 0.70)):
+                        has_positive_anchor = True
+
+            if dismissed_base_title:
+                self.franchise_lookup.setdefault(dismissed_base_title, []).append(
+                    (has_loved_same_franchise_tv, time_factor, source_mult)
+                )
+                self._has_any_penalty_rules = True
+
+            if not has_positive_anchor and norm_item_vec is not None:
+                if sem_dim is None:
+                    sem_dim = int(norm_item_vec.shape[0])
+                if norm_item_vec.shape[0] == sem_dim:
+                    sem_vecs.append(norm_item_vec)
+                    sem_tfs.append(time_factor)
+                    sem_mults.append(source_mult)
+                    sem_bases.append(dismissed_base_title)
+                    self._has_any_penalty_rules = True
+
+        if sem_vecs:
+            self.semantic_matrix = np.vstack(sem_vecs).astype(np.float32)
+            self.semantic_time_factors = np.asarray(sem_tfs, dtype=np.float32)
+            self.semantic_source_mults = np.asarray(sem_mults, dtype=np.float32)
+            self.semantic_base_titles = np.asarray(sem_bases, dtype=object)
+
+        if self.tier_aware and format_dismiss_tfs:
+            min_count = max(1, int(settings.FORMAT_AVERSION_MIN_COUNT))
+            base_pen = float(settings.FORMAT_AVERSION_PENALTY)
+            for fmt, tfs in format_dismiss_tfs.items():
+                net_count = len(tfs) - positives_by_format.get(fmt, 0)
+                if net_count >= min_count:
+                    avg_tf = sum(tfs) / len(tfs)
+                    self.format_penalty[fmt] = round(base_pen * avg_tf, 2)
+                    self._has_any_penalty_rules = True
+
+    def score_penalty(
+        self,
+        candidate_embedding: Optional[List[float]],
+        candidate: Optional[Dict[str, Any]] = None,
+    ) -> float:
+        if not self._has_any_penalty_rules or (not candidate_embedding and not candidate):
+            return 0.0
+
+        cand_title = str((candidate or {}).get("title") or (candidate or {}).get("name") or "")
+        cand_base_title = _extract_base_franchise_title(cand_title)
+        cand_mtype = (candidate or {}).get("media_type", "movie")
+        max_penalty = 0.0
+
+        # 2A. Escopo de Franquia (O(1))
+        if cand_base_title and cand_base_title in self.franchise_lookup:
+            for has_loved_tv, time_factor, source_mult in self.franchise_lookup[cand_base_title]:
+                if has_loved_tv:
+                    pen = ((6.0 * time_factor) if cand_mtype == "movie" else 0.0) * source_mult
+                else:
+                    pen = 12.0 * time_factor * source_mult
+                if pen > max_penalty:
+                    max_penalty = pen
+
+        # 2B. Escopo Semântico vetorizado (1 matvec BLAS)
+        if self.semantic_matrix is not None and candidate_embedding:
+            cand_vec = _normalize_emb_f32(candidate_embedding)
+            if cand_vec is not None and cand_vec.shape[0] == self.semantic_matrix.shape[1]:
+                sims = np.clip(self.semantic_matrix @ cand_vec, 0.0, 1.0)
+                mask = sims >= 0.75
+                if cand_base_title and self.semantic_base_titles is not None:
+                    mask = mask & (self.semantic_base_titles != cand_base_title)
+                if bool(np.any(mask)):
+                    norm_sims = (sims[mask] - 0.75) / 0.25
+                    pens = (
+                        (15.0 + norm_sims * 10.0)
+                        * self.semantic_time_factors[mask]
+                        * self.semantic_source_mults[mask]
+                    )
+                    sem_max = float(np.max(pens))
+                    if sem_max > max_penalty:
+                        max_penalty = sem_max
+
+        # 3. Aversão aprendida a formato satélite (somente candidatos do mesmo formato)
+        if self.tier_aware and self.format_penalty and candidate:
+            cand_fmt = candidate.get("content_format")
+            cand_tier = candidate.get("content_tier")
+            if not cand_fmt or not cand_tier:
+                cand_fmt, cand_tier = classify_content(candidate, self.seen_series_titles)
+            if cand_tier == "satellite" and cand_fmt in self.format_penalty:
+                fmt_pen = self.format_penalty[cand_fmt]
+                if fmt_pen > max_penalty:
+                    max_penalty = fmt_pen
+
+        return round(float(max_penalty), 1)
 
 
 def calculate_semantic_dismiss_penalty(
@@ -952,141 +1609,18 @@ def calculate_semantic_dismiss_penalty(
     dismissed_records: List[Any],
     candidate: Optional[Dict[str, Any]] = None,
     user_items: Optional[List[Dict[str, Any]]] = None,
+    penalty_ctx: Optional[DismissPenaltyContext] = None,
 ) -> float:
     """
-    Camada 2 (Penalidade Inteligente em 2 Escopos com Escudo de Recap e Escudo de Favoritos):
-    1. Escudo de Recap/Compilação: Se a obra dispensada for um filme de recap/compilação
-       ('edited from tv series', 'compilation', 'recap'), aplica 0.0 de penalidade para não
-       punir filmes canônicos nem outros animes.
-    2. Escudo de Âncora Positiva & Separação Franquia vs. Gênero:
-       - Se o usuário já possui âncora positiva na biblioteca (favorito ou nota >= 4.0) da mesma
-         franquia ou com alta similaridade semântica (>= 0.70) com o item dispensado:
-         * Candidatos de OUTRAS franquias recebem 0.0 de penalidade (protege o gênero).
-         * Candidatos da MESMA franquia recebem penalidade controlada de franquia (-12 pts para
-           sequências de filmes, ou -6 pts se o usuário favoritou a série de TV principal),
-           usando max() (nunca soma) para que múltiplos filmes dispensados não acumulem.
-       - Se o usuário NÃO possui âncora positiva próxima ao item dispensado, aplica a penalidade
-         semântica padrão (-15 a -25 pts para sim >= 0.75) com decaimento temporal.
+    Camada 2 (Penalidade Inteligente com Tier-Awareness, Escudo de Recap/Favoritos e Aversão a Formato).
+    Se penalty_ctx for fornecido (recomendado em loops), avalia em O(1)/BLAS sem recomputar âncoras.
     """
+    if penalty_ctx is not None:
+        return penalty_ctx.score_penalty(candidate_embedding, candidate=candidate)
     if not dismissed_records or (not candidate_embedding and not candidate):
         return 0.0
-
-    from app.recommendation.embeddings import calculate_cosine_similarity
-    from app.recommendation.orchestrator import _extract_base_franchise_title, is_tv_recap_compilation
-
-    cand_title = str((candidate or {}).get("title") or (candidate or {}).get("name") or "")
-    cand_base_title = _extract_base_franchise_title(cand_title)
-    cand_mtype = (candidate or {}).get("media_type", "movie")
-
-    # Pré-processa âncoras positivas do usuário (favoritos, nota >= 4.0 ou rewatch >= 1)
-    positive_anchors: List[Dict[str, Any]] = []
-    seen_series_titles: Set[str] = set()
-    for u_it in (user_items or []):
-        u_title = str(u_it.get("title") or "")
-        u_base = _extract_base_franchise_title(u_title)
-        u_mtype = u_it.get("media_type", "movie")
-        if u_mtype == "tv" and u_base:
-            seen_series_titles.add(u_base)
-        is_pos = (
-            bool(u_it.get("is_favorite"))
-            or float(u_it.get("rating") or 0.0) >= 4.0
-            or int(u_it.get("rewatch_count") or 0) >= 1
-            or int(u_it.get("ep_rewatches") or 0) >= 1
-        )
-        if is_pos:
-            positive_anchors.append({
-                "base_title": u_base,
-                "media_type": u_mtype,
-                "embedding": u_it.get("embedding"),
-            })
-
-    max_penalty = 0.0
-    now = datetime.now(timezone.utc)
-
-    for item in dismissed_records:
-        if isinstance(item, dict):
-            item_emb = item.get("embedding")
-            expires_at = item.get("expires_at")
-            created_at = item.get("created_at")
-            item_title = str(item.get("title") or "")
-            item_mtype = item.get("media_type", "movie") or "movie"
-            item_kws = item.get("keywords_list") or item.get("keywords") or []
-        else:
-            try:
-                item_emb = getattr(item, "embedding", None)
-                expires_at = getattr(item, "expires_at", None)
-                created_at = getattr(item, "created_at", None)
-                item_title = str(getattr(item, "title", "") or "")
-                item_mtype = getattr(item, "media_type", "movie") or "movie"
-                item_kws = getattr(item, "keywords_list", None) or []
-            except Exception:
-                continue
-
-        # 1. Escudo de Recap/Compilação: dispensar filme de recap nunca penaliza nenhuma obra
-        item_dict = {
-            "media_type": item_mtype,
-            "title": item_title,
-            "keywords_list": item_kws,
-        }
-        if is_tv_recap_compilation(item_dict, seen_series_titles):
-            continue
-
-        if expires_at and created_at:
-            total_duration = (expires_at - created_at).total_seconds() or 1.0
-            remaining = (expires_at - now).total_seconds()
-            time_factor = max(0.2, min(1.0, remaining / total_duration))
-        else:
-            time_factor = 1.0
-
-        dismissed_base_title = _extract_base_franchise_title(item_title)
-        same_franchise = bool(
-            cand_base_title
-            and dismissed_base_title
-            and cand_base_title == dismissed_base_title
-        )
-
-        # Verifica se o item dispensado é blindado por alguma âncora positiva do usuário
-        has_positive_anchor = False
-        has_loved_same_franchise_tv = False
-        for anc in positive_anchors:
-            if dismissed_base_title and anc["base_title"] == dismissed_base_title:
-                has_positive_anchor = True
-                if anc["media_type"] == "tv":
-                    has_loved_same_franchise_tv = True
-                break
-            if item_emb and anc.get("embedding"):
-                if calculate_cosine_similarity(item_emb, anc["embedding"]) >= 0.70:
-                    has_positive_anchor = True
-
-        # 2A. Escopo de Franquia (mesma franquia/coleção do item dispensado)
-        if same_franchise:
-            if has_loved_same_franchise_tv:
-                # Usuário ama a série de TV principal e dispensou um filme derivado/filler:
-                # aplica penalidade leve apenas sobre outros filmes derivados (e nunca soma 3x)
-                penalty = (6.0 * time_factor) if cand_mtype == "movie" else 0.0
-            else:
-                # Usuário dispensou uma sequência de franquia (ex: Shrek Terceiro -> Shrek Para Sempre)
-                penalty = 12.0 * time_factor
-            if penalty > max_penalty:
-                max_penalty = penalty
-            continue
-
-        # 2B. Escopo de Gênero/Subgênero (franquias diferentes)
-        if has_positive_anchor:
-            # Escudo de Gênero ativo: o usuário gosta do subgênero/vibe, apenas dispensou uma obra específica
-            continue
-
-        if not item_emb or not candidate_embedding:
-            continue
-
-        sim = calculate_cosine_similarity(candidate_embedding, item_emb)
-        if sim >= 0.75:
-            norm_sim = (sim - 0.75) / 0.25  # 0.0 a 1.0
-            penalty = (15.0 + norm_sim * 10.0) * time_factor
-            if penalty > max_penalty:
-                max_penalty = penalty
-
-    return round(max_penalty, 1)
+    ctx = DismissPenaltyContext(dismissed_records, user_items=user_items)
+    return ctx.score_penalty(candidate_embedding, candidate=candidate)
 
 
 async def refresh_explore_media_batch(
@@ -1142,9 +1676,9 @@ async def refresh_explore_media_batch(
         if getattr(it, "media", None) and getattr(it.media, "media_type", "") == "tv" and getattr(it.media, "title", None)
     }
     seen_series_titles.discard("")
-    dismissed_keys = await get_active_dismissed_media_keys(db, user_id)
+    dismissed_keys = await get_hidden_media_keys(db, user_id)
     dismissed_records = await get_user_dismissed_records(db, user_id)
-    dismissed_snapshots = await build_enriched_dismissed_snapshots(db, dismissed_records)
+    dismissed_snapshots = await build_enriched_dismissed_snapshots(db, dismissed_records, user_id=user_id)
 
     exclude_set: Set[int] = {int(x) for x in (exclude_ids or []) if x}
     cycle_excluded_keys: Set[Tuple[str, int]] = {(media_type, tid) for tid in exclude_set}
@@ -1162,6 +1696,8 @@ async def refresh_explore_media_batch(
             "title": getattr(m, "title", None),
             "media_type": getattr(m, "media_type", "movie"),
             "embedding": getattr(m, "embedding", None),
+            "content_format": getattr(m, "content_format", None),
+            "content_tier": getattr(m, "content_tier", None),
             "media_obj": m,
             "rating": getattr(it, "rating", None),
             "status": getattr(it, "status", None),
@@ -1169,6 +1705,8 @@ async def refresh_explore_media_batch(
             "rewatch_count": getattr(it, "rewatch_count", 0) or 0,
             "ep_rewatches": ep_rewatches,
         })
+
+    penalty_ctx = DismissPenaltyContext(dismissed_snapshots, user_items=user_item_snapshots) if dismissed_snapshots else None
 
     # 1. Busca semântica ANN em memória filtrada por media_type (zero chamadas HTTP)
     fetch_k = max(36, limit * 2)
@@ -1246,13 +1784,8 @@ async def refresh_explore_media_batch(
             except Exception:
                 pass
 
-        if dismissed_snapshots and (cand_emb or c):
-            pen = calculate_semantic_dismiss_penalty(
-                cand_emb,
-                dismissed_snapshots,
-                candidate=c,
-                user_items=user_item_snapshots,
-            )
+        if penalty_ctx is not None:
+            pen = penalty_ctx.score_penalty(cand_emb, candidate=c)
             if pen > 0:
                 score = max(0.0, round(score - pen, 1))
 
@@ -1354,9 +1887,9 @@ async def replenish_explore_media_items(
         }
         seen_series_titles.discard("")
 
-        dismissed_keys = await get_active_dismissed_media_keys(db, user_id)
+        dismissed_keys = await get_hidden_media_keys(db, user_id)
         dismissed_records = await get_user_dismissed_records(db, user_id)
-        dismissed_snapshots = await build_enriched_dismissed_snapshots(db, dismissed_records)
+        dismissed_snapshots = await build_enriched_dismissed_snapshots(db, dismissed_records, user_id=user_id)
 
         existing_keys: Set[Tuple[str, int]] = set()
         for it in current_items:
@@ -1380,6 +1913,8 @@ async def replenish_explore_media_items(
                 "title": getattr(m, "title", None),
                 "media_type": getattr(m, "media_type", "movie"),
                 "embedding": getattr(m, "embedding", None),
+                "content_format": getattr(m, "content_format", None),
+                "content_tier": getattr(m, "content_tier", None),
                 "media_obj": m,
                 "rating": getattr(it, "rating", None),
                 "status": getattr(it, "status", None),
@@ -1387,6 +1922,8 @@ async def replenish_explore_media_items(
                 "rewatch_count": getattr(it, "rewatch_count", 0) or 0,
                 "ep_rewatches": ep_rewatches,
             })
+
+        penalty_ctx = DismissPenaltyContext(dismissed_snapshots, user_items=user_item_snapshots) if dismissed_snapshots else None
 
         fetch_k = max(24, needed * 4)
         sem_cands = await search_semantic_candidates(
@@ -1465,13 +2002,8 @@ async def replenish_explore_media_items(
                 except Exception:
                     pass
 
-            if dismissed_snapshots and (cand_emb or c):
-                pen = calculate_semantic_dismiss_penalty(
-                    cand_emb,
-                    dismissed_snapshots,
-                    candidate=c,
-                    user_items=user_item_snapshots,
-                )
+            if penalty_ctx is not None:
+                pen = penalty_ctx.score_penalty(cand_emb, candidate=c)
                 if pen > 0:
                     score = max(0.0, round(score - pen, 1))
 

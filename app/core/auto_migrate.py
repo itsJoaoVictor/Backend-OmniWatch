@@ -624,7 +624,31 @@ async def run_auto_migrations():
             """))
             await session.commit()
             logger.info("✅ [AutoMigrate] Tabela 'translation_cache' validada.")
-            
+
+            # Sincronização de ocultos (origin) e classificação content_format / content_tier em media
+            await session.execute(text("""
+                ALTER TABLE user_universe_ignored_items
+                ADD COLUMN IF NOT EXISTS origin VARCHAR NOT NULL DEFAULT 'universe';
+            """))
+            await session.execute(text("""
+                CREATE INDEX IF NOT EXISTS ix_uuii_user_tmdb
+                ON user_universe_ignored_items (user_id, media_type, tmdb_id);
+            """))
+            await session.execute(text("""
+                ALTER TABLE media
+                ADD COLUMN IF NOT EXISTS content_format VARCHAR;
+            """))
+            await session.execute(text("""
+                ALTER TABLE media
+                ADD COLUMN IF NOT EXISTS content_tier VARCHAR;
+            """))
+            await session.execute(text("""
+                CREATE INDEX IF NOT EXISTS ix_media_content_tier
+                ON media (content_tier);
+            """))
+            await session.commit()
+            logger.info("✅ [AutoMigrate] Colunas 'origin', 'content_format', 'content_tier' e índices validados.")
+
     except Exception as e:
         logger.error(f"❌ [AutoMigrate] Falha ao verificar DDL idempotente: {e}")
 

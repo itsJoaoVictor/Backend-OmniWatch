@@ -768,6 +768,14 @@ async def add_to_list(db: AsyncSession, user_id: str, item: UserListItemCreate, 
             except Exception:
                 pass
 
+        if getattr(media, "content_tier", None) is None:
+            from app.recommendation.content_tier import classify_content
+            fmt, tier = classify_content(media)
+            media.content_format = fmt
+            media.content_tier = tier
+            await db.commit()
+            await db.refresh(media)
+
     # Determinação e validação de status para títulos não lançados
     from app.core.utils import is_date_released
     from fastapi import HTTPException
@@ -1373,6 +1381,36 @@ async def _async_post_process_new_item(
             item_obj = item_res.scalars().first()
             if item_obj and item_obj.media:
                 await update_user_profile(session, user_id, item_obj, item_obj.media, update_clusters=True)
+                # F3: Limpa silenciosamente qualquer dispensa/ocultamento anterior da obra adicionada manualmente
+                try:
+                    from app.core.config import settings
+                    if settings.HIDDEN_SYNC_ENABLED:
+                        from sqlalchemy import delete as sql_delete
+                        from app.recommendation.models import UserDismissedRecommendation
+                        from app.universes.models import UserUniverseIgnoredItem
+                        from app.core.cache import recommendations_seen_cache
+
+                        u_uuid = uuid.UUID(str(user_id))
+                        m_tmdb_id = item_obj.media.tmdb_id
+                        m_type = item_obj.media.media_type or "movie"
+                        await session.execute(
+                            sql_delete(UserDismissedRecommendation).where(
+                                UserDismissedRecommendation.user_id == u_uuid,
+                                UserDismissedRecommendation.tmdb_id == m_tmdb_id,
+                                UserDismissedRecommendation.media_type == m_type,
+                            )
+                        )
+                        await session.execute(
+                            sql_delete(UserUniverseIgnoredItem).where(
+                                UserUniverseIgnoredItem.user_id == u_uuid,
+                                UserUniverseIgnoredItem.tmdb_id == m_tmdb_id,
+                                UserUniverseIgnoredItem.media_type == m_type,
+                            )
+                        )
+                        await session.commit()
+                        recommendations_seen_cache.delete_prefix(str(user_id))
+                except Exception as clean_err:
+                    logger.warning(f"Erro ao limpar ocultos após adição manual: {clean_err}")
         except Exception as e:
             logger.warning(f"Erro ao atualizar perfil do usuário em background: {e}")
 

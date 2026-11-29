@@ -6,6 +6,7 @@ import numpy as np
 from typing import Dict, Any, List, Optional, Tuple, Set
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
+from app.core.config import settings
 from app.users.models import User
 from app.tracking.models import UserListItem
 from app.media.models import Media
@@ -548,6 +549,15 @@ async def train_ranker_model(db: AsyncSession, tune_hyperparameters: bool = Fals
             if ev_type in ("click", "add_to_list"):
                 label = 1
             elif ev_type == "dismiss":
+                if settings.TIER_AWARE_PENALTY_ENABLED:
+                    from app.recommendation.content_tier import classify_content
+                    ev_tier = (
+                        getattr(cand_m, "content_tier", None)
+                        if cand_m
+                        else None
+                    ) or classify_content(cand_m or cand_dict)[1]
+                    if ev_tier == "satellite":
+                        continue
                 label = 0
             else:
                 continue
@@ -567,12 +577,27 @@ async def train_ranker_model(db: AsyncSession, tune_hyperparameters: bool = Fals
             user_y.append(label)
             seen_sample_keys.add(sample_key)
 
-        # 2.6 Rótulos a partir de UserDismissedRecommendation (Hard Negative: y=0)
+        # 2.6 Rótulos a partir de UserDismissedRecommendation (Hard Negative: y=0; ignora satélites)
         for dis in dismissed_items:
             sample_key = (dis.media_type, dis.tmdb_id)
             if sample_key in seen_sample_keys:
                 continue
             cand_m = next((m for m in all_media if m.tmdb_id == dis.tmdb_id and m.media_type == dis.media_type), None)
+            if settings.TIER_AWARE_PENALTY_ENABLED:
+                from app.recommendation.content_tier import classify_content
+                dis_tier = (
+                    getattr(cand_m, "content_tier", None)
+                    if cand_m
+                    else None
+                ) or classify_content(
+                    cand_m
+                    or {
+                        "media_type": dis.media_type,
+                        "title": getattr(dis, "title", "") or "",
+                    }
+                )[1]
+                if dis_tier == "satellite":
+                    continue
             cand_dict = {
                 "id": dis.tmdb_id,
                 "media_type": dis.media_type,

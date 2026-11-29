@@ -178,8 +178,30 @@ async def rebuild_user_profile(db: AsyncSession, user_id: str) -> Optional[User]
                             neg_emb_sum += neg_weight * m_emb
                         neg_weight_total += neg_weight
 
-    # Penalidade suave de obras dispensadas no vetor semântico
+    # Penalidade suave de obras dispensadas no vetor semântico (ignora satélites quando TIER_AWARE_PENALTY_ENABLED=True)
+    satellite_dismissed_keys = set()
+    if dismissed_items and settings.TIER_AWARE_PENALTY_ENABLED:
+        from app.recommendation.content_tier import classify_content
+        d_tids = [d.tmdb_id for d in dismissed_items if getattr(d, "tmdb_id", None)]
+        media_by_pair: Dict[Tuple[str, int], Media] = {}
+        if d_tids:
+            m_res = await db.execute(select(Media).where(Media.tmdb_id.in_(d_tids)))
+            for m_row in m_res.scalars().all():
+                media_by_pair[(m_row.media_type or "movie", m_row.tmdb_id)] = m_row
+        for d in dismissed_items:
+            pair = (getattr(d, "media_type", "movie") or "movie", getattr(d, "tmdb_id", None))
+            m_row = media_by_pair.get(pair)
+            if m_row is not None:
+                c_tier = m_row.content_tier or classify_content(m_row)[1]
+            else:
+                c_tier = classify_content({"media_type": pair[0], "title": getattr(d, "title", "")})[1]
+            if c_tier == "satellite":
+                satellite_dismissed_keys.add(pair)
+
     for d in dismissed_items:
+        pair = (getattr(d, "media_type", "movie") or "movie", getattr(d, "tmdb_id", None))
+        if pair in satellite_dismissed_keys:
+            continue
         if d.embedding:
             d_emb = np.array(d.embedding, dtype=np.float32)
             if d_emb.shape == (settings.EMBEDDING_DIM,):

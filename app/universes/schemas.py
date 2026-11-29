@@ -36,6 +36,8 @@ class UniverseItemResponse(BaseModel):
     status: Optional[str] = None
     rating: Optional[float] = None
     is_ignored: bool = False
+    ignored_origin: Optional[str] = None
+    is_dismissed_in_recs: bool = False
     is_recap: bool = False
 
     class Config:

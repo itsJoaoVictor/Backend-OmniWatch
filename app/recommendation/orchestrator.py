@@ -921,18 +921,11 @@ def _damped_quality(c: Dict[str, Any]) -> float:
     return (va * vc + 6.5 * 50.0) / (vc + 50.0)
 
 
-def _extract_base_franchise_title(title: Optional[str]) -> str:
-    import re
-    if not title:
-        return ""
-    base = str(title).strip().split(":")[0].split(" - ")[0].split(" – ")[0].strip()
-    base = re.sub(
-        r"\s+(?:[2-9]|ii|iii|iv|v|vi|vii|terceiro|para sempre|o filme|the movie|parte\s+\w+)$",
-        "",
-        base,
-        flags=re.IGNORECASE,
-    ).strip().lower()
-    return base
+from app.recommendation.content_tier import (
+    _extract_base_franchise_title,
+    is_tv_recap_compilation,
+    classify_content,
+)
 
 
 def _franchise_key(c: Dict[str, Any]) -> Optional[str]:
@@ -956,63 +949,6 @@ def _franchise_key(c: Dict[str, Any]) -> Optional[str]:
         return None
     base = _extract_base_franchise_title(title)
     return f"title:{base}" if base else None
-
-
-def is_tv_recap_compilation(
-    candidate: Dict[str, Any],
-    seen_series_titles: Optional[Set[str]] = None,
-) -> bool:
-    """
-    Camada 1 (Filtro Preventivo de Recaps/Compilações):
-    Identifica filmes que são compilações/recaps de episódios de séries de TV
-    (ex.: 'Demon Slayer: Vínculo de Irmãos', 'Demon Slayer: Arco de Encontro de Hashira',
-    'Attack on Titan: O Último Ataque'), preservando filmes canônicos/originais de franquia
-    (ex.: 'Demon Slayer: Mugen Train', 'Demon Slayer: Castelo Infinito', 'Jujutsu Kaisen 0').
-    """
-    if candidate.get("media_type", "movie") != "movie":
-        return False
-
-    raw_kws = candidate.get("keywords_list") or candidate.get("keywords") or []
-    kw_set: Set[str] = set()
-    for k in raw_kws:
-        if isinstance(k, dict):
-            name = str(k.get("name", "")).strip().lower()
-        else:
-            name = str(k).strip().lower()
-        if name:
-            kw_set.add(name)
-
-    # 1. Tag oficial do TMDB para filmes editados/compilados a partir de episódios de série de TV
-    if "edited from tv series" in kw_set or "tv compilation" in kw_set or "recap" in kw_set:
-        return True
-
-    title = str(candidate.get("title") or candidate.get("name") or "")
-    overview = str(candidate.get("overview") or "").lower()
-    base_title = _extract_base_franchise_title(title)
-
-    # 2. Se possui tag 'compilation' e pertence a anime/mangá ou a uma série já presente na biblioteca do usuário
-    if "compilation" in kw_set:
-        if kw_set & {"anime", "based on manga", "shounen", "shonen", "seinen"}:
-            return True
-        if seen_series_titles and base_title and base_title in seen_series_titles:
-            return True
-
-    # 3. Heurística textual defensiva para recaps sem keywords completas de séries que o usuário já conhece
-    if seen_series_titles and base_title and base_title in seen_series_titles:
-        recap_markers = (
-            "reconta os primeiros episódios",
-            "filme de compilação",
-            "compilação dos episódios",
-            "episódios compilados",
-            "resumo da temporada",
-            "recap",
-            "omnibus",
-        )
-        text_blob = f"{title.lower()} {overview}"
-        if any(marker in text_blob for marker in recap_markers):
-            return True
-
-    return False
 
 
 def _cap_per_franchise(items: List[Dict[str, Any]], limit: int, max_per: int = 2) -> List[Dict[str, Any]]:
@@ -1150,10 +1086,10 @@ async def get_personalized_recommendations(
     # 2. Filter out already watched/watchlisted items and dismissed items usando chave canônica (media_type, tmdb_id)
     from app.tracking.services import get_user_list
     from app.recommendation.service import (
-        get_active_dismissed_media_keys,
+        get_hidden_media_keys,
         get_user_dismissed_records,
         build_enriched_dismissed_snapshots,
-        calculate_semantic_dismiss_penalty,
+        DismissPenaltyContext,
     )
     user_list = await get_user_list(db, user_id)
     seen_media_keys = {(item.media.media_type, item.media.tmdb_id) for item in user_list if item.media}
@@ -1163,9 +1099,9 @@ async def get_personalized_recommendations(
         if item.media and getattr(item.media, "media_type", "") == "tv" and getattr(item.media, "title", None)
     }
     seen_series_titles.discard("")
-    dismissed_keys = await get_active_dismissed_media_keys(db, user_id)
+    dismissed_keys = await get_hidden_media_keys(db, user_id)
     dismissed_records = await get_user_dismissed_records(db, user_id)
-    dismissed_snapshots = await build_enriched_dismissed_snapshots(db, dismissed_records)
+    dismissed_snapshots = await build_enriched_dismissed_snapshots(db, dismissed_records, user_id=user_id)
     seen_media_keys = seen_media_keys.union(dismissed_keys)
 
     # Cria snapshots imutáveis em memória para isolar do ciclo de vida da sessão SQLAlchemy
@@ -1179,6 +1115,8 @@ async def get_personalized_recommendations(
                 "title": getattr(m, "title", None) if m else None,
                 "media_type": getattr(m, "media_type", "movie") if m else "movie",
                 "embedding": getattr(m, "embedding", None) if m else None,
+                "content_format": getattr(m, "content_format", None) if m else None,
+                "content_tier": getattr(m, "content_tier", None) if m else None,
                 "media_obj": m,
                 "rating": getattr(it, "rating", None),
                 "status": getattr(it, "status", None),
@@ -1188,6 +1126,8 @@ async def get_personalized_recommendations(
             })
         except Exception:
             pass
+
+    penalty_ctx = DismissPenaltyContext(dismissed_snapshots, user_items=user_item_snapshots) if dismissed_snapshots else None
 
     filtered_discover_movies = [
         c for c in discover_candidates
@@ -1431,14 +1371,9 @@ async def get_personalized_recommendations(
         elif c.get("semantic") and c.get("semantic_score", 0) >= 70.0 and "✨ Afinidade Semântica" not in top_tags:
             top_tags.append("✨ Afinidade Semântica")
 
-        # Aplica penalidade contextual inteligente (Camada 2: Escudo de Recap + Escudo de Âncora Positiva + Franquia vs Gênero)
-        if dismissed_snapshots and (cand_emb or c):
-            penalty = calculate_semantic_dismiss_penalty(
-                cand_emb,
-                dismissed_snapshots,
-                candidate=c,
-                user_items=user_item_snapshots,
-            )
+        # Aplica penalidade contextual inteligente (Camada 2: Tier-Aware + Escudo de Recap/Favoritos + Franquia vs Gênero)
+        if penalty_ctx is not None:
+            penalty = penalty_ctx.score_penalty(cand_emb, candidate=c)
             if penalty > 0:
                 final_score = max(0.0, round(final_score - penalty, 1))
 
@@ -2024,10 +1959,10 @@ async def get_upcoming_recommendations(
 
     # Filtrar itens que o usuário já adicionou na lista ou dispensou usando chave canônica (media_type, tmdb_id)
     from app.tracking.services import get_user_list
-    from app.recommendation.service import get_active_dismissed_media_keys
+    from app.recommendation.service import get_hidden_media_keys
     user_list = await get_user_list(db, user_id)
     seen_media_keys = {(item.media.media_type, item.media.tmdb_id) for item in user_list if item.media}
-    dismissed_keys = await get_active_dismissed_media_keys(db, user_id)
+    dismissed_keys = await get_hidden_media_keys(db, user_id)
     seen_media_keys = seen_media_keys.union(dismissed_keys)
 
     user_item_snapshots = []
@@ -2225,9 +2160,9 @@ async def get_recent_vibe_recommendations(
                 if bt:
                     seen_series_titles_vibe.add(bt)
 
-    from app.recommendation.service import get_active_dismissed_media_keys
+    from app.recommendation.service import get_hidden_media_keys
     from app.recommendation.models import UserRecommendation
-    dismissed_keys = await get_active_dismissed_media_keys(db, str(user_id))
+    dismissed_keys = await get_hidden_media_keys(db, str(user_id))
     excluded_keys = seen_keys.union(dismissed_keys)
     if exclude_keys:
         excluded_keys = excluded_keys.union(exclude_keys)

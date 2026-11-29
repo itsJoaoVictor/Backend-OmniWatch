@@ -20,7 +20,7 @@ from app.recommendation.orchestrator import (
     apply_fast_dpp_reranking,
 )
 from app.recommendation.embeddings import calculate_cosine_similarity
-from app.recommendation.service import get_active_dismissed_media_keys, sanitize_recommendation_item
+from app.recommendation.service import get_hidden_media_keys, sanitize_recommendation_item
 
 logger = logging.getLogger(__name__)
 
@@ -96,10 +96,10 @@ async def get_together_recommendations(
 
     in_both_watchlists = watchlist_a.intersection(watchlist_b)
 
-    # RN: Recomendações Ocultadas / Dispensadas por A ou por B (chave composta)
+    # RN: Recomendações Ocultadas / Dispensadas ou Ignoradas em Universos por A ou por B (chave composta)
     dismissed_a, dismissed_b = await asyncio.gather(
-        get_active_dismissed_media_keys(db, str(current_user_id)),
-        get_active_dismissed_media_keys(db, str(friend_id)),
+        get_hidden_media_keys(db, str(current_user_id)),
+        get_hidden_media_keys(db, str(friend_id)),
     )
     dismissed_both = dismissed_a.union(dismissed_b)
 

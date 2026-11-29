@@ -30,9 +30,9 @@ from app.recommendation.service import (
     refresh_explore_media_batch,
     ensure_explore_minimum_items,
     dismiss_recommendation,
-    undismiss_recommendation,
+    undismiss_recommendation_detailed,
     get_user_dismissed_records,
-    get_active_dismissed_tmdb_ids,
+    get_hidden_tmdb_ids,
     MAX_STALE_SECONDS,
     EXPLORE_TARGET_PER_TYPE,
     EXPLORE_MIN_PER_TYPE,
@@ -111,7 +111,7 @@ async def _get_user_seen_tmdb_ids(db: AsyncSession, user_id: str) -> set:
             )
             result = await db.execute(stmt)
             seen = set(result.scalars().all())
-            dismissed = await get_active_dismissed_tmdb_ids(db, user_id)
+            dismissed = await get_hidden_tmdb_ids(db, user_id)
             all_seen = seen.union(dismissed)
             recommendations_seen_cache.set(user_key, all_seen)
             return all_seen
@@ -824,7 +824,8 @@ async def dismiss_recommendation_endpoint(
             "status": "success",
             "message": "Recomendação dispensada com sucesso.",
             "tmdb_id": item.tmdb_id,
-            "expires_at": item.expires_at.isoformat()
+            "expires_at": item.expires_at.isoformat(),
+            "hidden_in_universes": getattr(item, "_hidden_in_universes", []),
         }
     except Exception as e:
         logger.exception(e)
@@ -840,17 +841,20 @@ async def undismiss_recommendation_endpoint(
     Restaura uma recomendação previamente dispensada.
     """
     try:
-        success = await undismiss_recommendation(
+        res = await undismiss_recommendation_detailed(
             db=db,
             user_id=current_user_id,
             tmdb_id=payload.tmdb_id,
             media_type=payload.media_type
         )
         recommendations_seen_cache.delete_prefix(str(current_user_id))
+        success = bool(res.get("restored"))
         return {
             "status": "success" if success else "not_found",
             "restored": success,
-            "tmdb_id": payload.tmdb_id
+            "tmdb_id": payload.tmdb_id,
+            "restored_universes": res.get("restored_universes", []),
+            "added_to_library": bool(res.get("added_to_library", False)),
         }
     except Exception as e:
         logger.exception(e)
@@ -863,10 +867,50 @@ async def list_dismissed_recommendations_endpoint(
     db: AsyncSession = Depends(get_db)
 ):
     """
-    Retorna a lista de obras dispensadas ativas do usuário para a tela de configurações/perfil.
+    Retorna a lista de obras dispensadas ativas do usuário para a tela de configurações/perfil,
+    incluindo os universos seguidos onde cada obra também está ocultada.
     """
     try:
+        import uuid
+        from sqlalchemy import and_
+        from sqlalchemy.future import select
+        from app.universes.models import Universe, UserUniverse, UserUniverseIgnoredItem
+
         items = await get_user_dismissed_records(db, current_user_id, limit=limit)
+        hidden_map: dict[tuple[str, int], list[str]] = {}
+        tids = [it.tmdb_id for it in items if getattr(it, "tmdb_id", None)]
+        if tids:
+            try:
+                u_uuid = uuid.UUID(str(current_user_id))
+                u_stmt = (
+                    select(
+                        UserUniverseIgnoredItem.media_type,
+                        UserUniverseIgnoredItem.tmdb_id,
+                        Universe.name,
+                    )
+                    .join(Universe, Universe.id == UserUniverseIgnoredItem.universe_id)
+                    .join(
+                        UserUniverse,
+                        and_(
+                            UserUniverse.universe_id == Universe.id,
+                            UserUniverse.user_id == u_uuid,
+                        ),
+                    )
+                    .where(
+                        UserUniverseIgnoredItem.user_id == u_uuid,
+                        UserUniverseIgnoredItem.tmdb_id.in_(tids),
+                    )
+                )
+                u_res = await db.execute(u_stmt)
+                for mtype, tid, uname in u_res.all():
+                    if uname:
+                        key = (mtype or "movie", tid)
+                        names = hidden_map.setdefault(key, [])
+                        if uname not in names:
+                            names.append(uname)
+            except Exception as ue:
+                logger.warning(f"Falha ao carregar universos ocultos para /dismissed: {ue}")
+
         return [
             {
                 "id": str(it.id),
@@ -875,7 +919,8 @@ async def list_dismissed_recommendations_endpoint(
                 "title": it.title,
                 "poster_path": it.poster_path,
                 "expires_at": it.expires_at.isoformat(),
-                "created_at": it.created_at.isoformat()
+                "created_at": it.created_at.isoformat(),
+                "hidden_in_universes": hidden_map.get((it.media_type or "movie", it.tmdb_id), []),
             }
             for it in items
         ]

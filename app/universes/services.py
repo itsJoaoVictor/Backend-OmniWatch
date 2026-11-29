@@ -1,11 +1,12 @@
 import asyncio
 import logging
 import httpx
-from uuid import UUID
+from uuid import UUID, uuid4
 from datetime import datetime, timezone
 from typing import List, Optional, Dict, Any, Set, Tuple, Iterable
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, delete, or_
+from sqlalchemy import select, delete, or_, and_
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import selectinload
 
 from app.core.config import settings
@@ -2157,6 +2158,12 @@ async def _background_enrich_universe_follow(user_id_str: str, media_ids: List[U
                                 media.cast_ids = tmdb_data.cast_ids or []
                                 media.crew_ids = tmdb_data.crew_ids or []
 
+                    # Recalcula content_format / content_tier com os metadados enriquecidos
+                    from app.recommendation.content_tier import classify_content
+                    fmt, tier = classify_content(media)
+                    media.content_format = fmt
+                    media.content_tier = tier
+
                     # Embedding semântico em background se ainda não possuir
                     if not media.embedding:
                         dummy_dict = {
@@ -2236,15 +2243,32 @@ async def follow_universe(
     else:
         user_universe.auto_add = auto_add
 
-    # Persiste os itens expressamente ignorados pelo usuário neste universo
+    # Persiste os itens expressamente ignorados pelo usuário neste universo (e respeita dismisses ativos)
     existing_ign_stmt = select(UserUniverseIgnoredItem).where(
         UserUniverseIgnoredItem.user_id == user_id,
         UserUniverseIgnoredItem.universe_id == universe.id,
     )
     existing_ign_res = await db.execute(existing_ign_stmt)
-    pre_ignored = {(x.tmdb_id, x.media_type) for x in existing_ign_res.scalars().all()}
+    pre_origins: Dict[Tuple[int, str], str] = {
+        (x.tmdb_id, x.media_type): (getattr(x, "origin", None) or "universe")
+        for x in existing_ign_res.scalars().all()
+    }
 
-    ignored_set: Set[Tuple[int, str]] = set(ignored_items or []).union(pre_ignored)
+    active_dismissed_pairs: Set[Tuple[int, str]] = set()
+    universe_tmdb_ids = [it.tmdb_id for it in universe.items]
+    if settings.HIDDEN_SYNC_ENABLED and universe_tmdb_ids:
+        from app.recommendation.models import UserDismissedRecommendation
+        now_utc = datetime.now(timezone.utc)
+        dis_res = await db.execute(
+            select(UserDismissedRecommendation.tmdb_id, UserDismissedRecommendation.media_type).where(
+                UserDismissedRecommendation.user_id == user_id,
+                UserDismissedRecommendation.expires_at > now_utc,
+                UserDismissedRecommendation.tmdb_id.in_(universe_tmdb_ids),
+            )
+        )
+        active_dismissed_pairs = {(r[0], r[1] or "movie") for r in dis_res.all()}
+
+    ignored_set: Set[Tuple[int, str]] = set(ignored_items or []).union(pre_origins.keys()).union(active_dismissed_pairs)
     await db.execute(
         delete(UserUniverseIgnoredItem).where(
             UserUniverseIgnoredItem.user_id == user_id,
@@ -2252,12 +2276,19 @@ async def follow_universe(
         )
     )
     for tid, mtype in ignored_set:
+        if pre_origins.get((tid, mtype)) == "universe":
+            item_origin = "universe"
+        elif (tid, mtype) in active_dismissed_pairs:
+            item_origin = "recommendation"
+        else:
+            item_origin = "universe"
         db.add(
             UserUniverseIgnoredItem(
                 user_id=user_id,
                 universe_id=universe.id,
                 tmdb_id=tid,
                 media_type=mtype,
+                origin=item_origin,
             )
         )
 
@@ -2272,7 +2303,6 @@ async def follow_universe(
     await db.commit()
 
     # Busca itens já na lista do usuário (escopo restrito aos itens deste universo O(K))
-    universe_tmdb_ids = [it.tmdb_id for it in universe.items]
     existing_user_pairs: Dict[Tuple[int, str], Media] = {}
     if universe_tmdb_ids:
         list_stmt = (
@@ -2325,6 +2355,7 @@ async def follow_universe(
             pair = (it.tmdb_id, it.media_type)
             media_obj = existing_medias.get(pair)
             if not media_obj:
+                from app.recommendation.content_tier import classify_content
                 media_obj = Media(
                     tmdb_id=it.tmdb_id,
                     media_type=it.media_type,
@@ -2336,6 +2367,9 @@ async def follow_universe(
                     universe_key=universe.universe_key,
                     universe_name=universe.name,
                 )
+                fmt, tier = classify_content(media_obj)
+                media_obj.content_format = fmt
+                media_obj.content_tier = tier
                 db.add(media_obj)
                 existing_medias[pair] = media_obj
                 new_medias.append(media_obj)
@@ -2343,6 +2377,11 @@ async def follow_universe(
                 if not media_obj.universe_key:
                     media_obj.universe_key = universe.universe_key
                     media_obj.universe_name = universe.name
+                if getattr(media_obj, "content_tier", None) is None:
+                    from app.recommendation.content_tier import classify_content
+                    fmt, tier = classify_content(media_obj)
+                    media_obj.content_format = fmt
+                    media_obj.content_tier = tier
 
         if new_medias:
             await db.flush()
@@ -2409,6 +2448,90 @@ async def unfollow_universe(db: AsyncSession, user_id: UUID, universe_key: str) 
     return True
 
 
+async def _sync_universe_ignore_cross_effects(
+    db: AsyncSession,
+    user_id: UUID,
+    universe_id: UUID,
+    tmdb_id: int,
+    media_type: str,
+    is_ignored: bool,
+) -> bool:
+    """
+    Sincroniza efeitos cruzados ao ocultar/reexibir uma obra em um universo:
+    - Ocultar: propaga origin='universe' para outros universos seguidos com a mesma obra
+      e ejeta imediatamente a obra dos carrosséis de recomendações.
+    - Reexibir: remove o oculto de outros universos, apaga dispensas ativas nas
+      recomendações e marca recomendações como stale.
+    """
+    from app.core.cache import recommendations_seen_cache
+    from app.recommendation.models import UserDismissedRecommendation
+    from app.recommendation.service import (
+        eject_media_from_user_recommendations,
+        mark_user_recommendations_stale,
+    )
+
+    changed_cross = False
+    if is_ignored:
+        other_stmt = (
+            select(UniverseItem.universe_id)
+            .join(UserUniverse, UserUniverse.universe_id == UniverseItem.universe_id)
+            .where(
+                UserUniverse.user_id == user_id,
+                UniverseItem.universe_id != universe_id,
+                UniverseItem.tmdb_id == tmdb_id,
+                UniverseItem.media_type == media_type,
+            )
+            .distinct()
+        )
+        other_res = await db.execute(other_stmt)
+        other_univ_ids = [row[0] for row in other_res.all() if row[0]]
+        if other_univ_ids:
+            vals = [
+                {
+                    "id": uuid4(),
+                    "user_id": user_id,
+                    "universe_id": uid,
+                    "tmdb_id": tmdb_id,
+                    "media_type": media_type,
+                    "origin": "universe",
+                }
+                for uid in other_univ_ids
+            ]
+            await db.execute(
+                pg_insert(UserUniverseIgnoredItem)
+                .values(vals)
+                .on_conflict_do_nothing(constraint="uq_user_universe_ignored_item")
+            )
+            await db.commit()
+            changed_cross = True
+
+        await eject_media_from_user_recommendations(db, str(user_id), tmdb_id, media_type=media_type)
+        recommendations_seen_cache.delete_prefix(str(user_id))
+        return changed_cross
+
+    del_other = await db.execute(
+        delete(UserUniverseIgnoredItem).where(
+            UserUniverseIgnoredItem.user_id == user_id,
+            UserUniverseIgnoredItem.universe_id != universe_id,
+            UserUniverseIgnoredItem.tmdb_id == tmdb_id,
+            UserUniverseIgnoredItem.media_type == media_type,
+        )
+    )
+    del_dis = await db.execute(
+        delete(UserDismissedRecommendation).where(
+            UserDismissedRecommendation.user_id == user_id,
+            UserDismissedRecommendation.tmdb_id == tmdb_id,
+            UserDismissedRecommendation.media_type == media_type,
+        )
+    )
+    if (getattr(del_other, "rowcount", 0) or 0) > 0 or (getattr(del_dis, "rowcount", 0) or 0) > 0:
+        changed_cross = True
+    await db.commit()
+    await mark_user_recommendations_stale(db, str(user_id))
+    recommendations_seen_cache.delete_prefix(str(user_id))
+    return changed_cross
+
+
 async def toggle_universe_item_ignored(
     db: AsyncSession,
     user_id: UUID,
@@ -2451,8 +2574,12 @@ async def toggle_universe_item_ignored(
                     universe_id=universe.id,
                     tmdb_id=tmdb_id,
                     media_type=media_type,
+                    origin="universe",
                 )
             )
+            changed = True
+        elif getattr(existing, "origin", "universe") != "universe":
+            existing.origin = "universe"
             changed = True
 
         # Verifica se o usuário já segue este universo
@@ -2494,12 +2621,25 @@ async def toggle_universe_item_ignored(
             await db.commit()
             if removed_from_library:
                 invalidate_user_stats_cache(str(user_id))
+            if settings.HIDDEN_SYNC_ENABLED:
+                await _sync_universe_ignore_cross_effects(
+                    db, user_id, universe.id, tmdb_id, media_type, True
+                )
             return {"success": True, "removed_from_library": removed_from_library}
         return {"success": False, "removed_from_library": False}
     elif not is_ignored and existing:
         await db.delete(existing)
         await db.commit()
+        if settings.HIDDEN_SYNC_ENABLED:
+            await _sync_universe_ignore_cross_effects(
+                db, user_id, universe.id, tmdb_id, media_type, False
+            )
         return {"success": True, "removed_from_library": False}
+    elif not is_ignored and settings.HIDDEN_SYNC_ENABLED:
+        cross_cleared = await _sync_universe_ignore_cross_effects(
+            db, user_id, universe.id, tmdb_id, media_type, False
+        )
+        return {"success": cross_cleared, "removed_from_library": False}
     return {"success": False, "removed_from_library": False}
 
 
@@ -2599,10 +2739,12 @@ async def _build_universe_detail_response(
     user_items_by_pair: Optional[Dict[Tuple[int, str], Tuple[UserListItem, Media]]] = None,
     user_universe: Optional[UserUniverse] = None,
     ignored_pairs: Optional[Set[Tuple[int, str]]] = None,
+    ignored_origins: Optional[Dict[Tuple[int, str], str]] = None,
+    dismissed_pairs: Optional[Set[Tuple[int, str]]] = None,
 ) -> UserUniverseDetailResponse:
     """Monta o payload detalhado de um universo cruzando com status, notas e itens ignorados."""
+    universe_tmdb_ids = [it.tmdb_id for it in universe.items]
     if user_items_by_pair is None:
-        universe_tmdb_ids = [it.tmdb_id for it in universe.items]
         user_items_by_pair = {}
         if universe_tmdb_ids:
             list_stmt = (
@@ -2618,13 +2760,34 @@ async def _build_universe_detail_response(
                 (media.tmdb_id, media.media_type): (uli, media) for uli, media in list_res.all()
             }
 
-    if ignored_pairs is None:
+    if ignored_pairs is None or ignored_origins is None:
         ign_stmt = select(UserUniverseIgnoredItem).where(
             UserUniverseIgnoredItem.user_id == user_id,
             UserUniverseIgnoredItem.universe_id == universe.id,
         )
         ign_res = await db.execute(ign_stmt)
-        ignored_pairs = {(x.tmdb_id, x.media_type) for x in ign_res.scalars().all()}
+        ign_rows = ign_res.scalars().all()
+        if ignored_pairs is None:
+            ignored_pairs = {(x.tmdb_id, x.media_type) for x in ign_rows}
+        if ignored_origins is None:
+            ignored_origins = {
+                (x.tmdb_id, x.media_type): (getattr(x, "origin", None) or "universe")
+                for x in ign_rows
+            }
+
+    if dismissed_pairs is None:
+        dismissed_pairs = set()
+        if settings.HIDDEN_SYNC_ENABLED and universe_tmdb_ids:
+            from app.recommendation.models import UserDismissedRecommendation
+            now_utc = datetime.now(timezone.utc)
+            dis_res = await db.execute(
+                select(UserDismissedRecommendation.tmdb_id, UserDismissedRecommendation.media_type).where(
+                    UserDismissedRecommendation.user_id == user_id,
+                    UserDismissedRecommendation.expires_at > now_utc,
+                    UserDismissedRecommendation.tmdb_id.in_(universe_tmdb_ids),
+                )
+            )
+            dismissed_pairs = {(r[0], r[1] or "movie") for r in dis_res.all()}
 
     if user_universe is not None:
         uu = user_universe
@@ -2708,6 +2871,8 @@ async def _build_universe_detail_response(
                 status=status,
                 rating=rating,
                 is_ignored=is_ignored,
+                ignored_origin=ignored_origins.get(pair) if is_ignored else None,
+                is_dismissed_in_recs=pair in dismissed_pairs,
                 is_recap=is_recap,
             )
         )
@@ -2797,6 +2962,7 @@ async def get_user_universes(
     # Pré-carrega itens ignorados de todos os universos acompanhados em 1 única query
     universe_ids = [universe.id for _, universe in rows if universe]
     ignored_map: Dict[UUID, Set[Tuple[int, str]]] = {}
+    ignored_origins_map: Dict[UUID, Dict[Tuple[int, str], str]] = {}
     if universe_ids:
         ign_stmt = select(UserUniverseIgnoredItem).where(
             UserUniverseIgnoredItem.user_id == user_id,
@@ -2804,7 +2970,25 @@ async def get_user_universes(
         )
         ign_res = await db.execute(ign_stmt)
         for item in ign_res.scalars().all():
-            ignored_map.setdefault(item.universe_id, set()).add((item.tmdb_id, item.media_type))
+            pair = (item.tmdb_id, item.media_type)
+            ignored_map.setdefault(item.universe_id, set()).add(pair)
+            ignored_origins_map.setdefault(item.universe_id, {})[pair] = (
+                getattr(item, "origin", None) or "universe"
+            )
+
+    # Pré-carrega dispensas ativas nas recomendações em 1 única query
+    preloaded_dismissed_pairs: Set[Tuple[int, str]] = set()
+    if settings.HIDDEN_SYNC_ENABLED and all_tmdb_ids:
+        from app.recommendation.models import UserDismissedRecommendation
+        now_utc = datetime.now(timezone.utc)
+        dis_res = await db.execute(
+            select(UserDismissedRecommendation.tmdb_id, UserDismissedRecommendation.media_type).where(
+                UserDismissedRecommendation.user_id == user_id,
+                UserDismissedRecommendation.expires_at > now_utc,
+                UserDismissedRecommendation.tmdb_id.in_(all_tmdb_ids),
+            )
+        )
+        preloaded_dismissed_pairs = {(r[0], r[1] or "movie") for r in dis_res.all()}
 
     results: List[UserUniverseDetailResponse] = []
     for uc, universe in rows:
@@ -2816,6 +3000,8 @@ async def get_user_universes(
             user_items_by_pair=preloaded_user_items,
             user_universe=uc,
             ignored_pairs=ignored_map.get(universe.id, set()),
+            ignored_origins=ignored_origins_map.get(universe.id, {}),
+            dismissed_pairs=preloaded_dismissed_pairs,
         )
         results.append(detail)
     if sort_by == "progress_desc":
@@ -2951,61 +3137,141 @@ async def sync_universe_from_sources(
 
     items_to_ensure = universe.items if user_id else new_items
     if follower_ids and items_to_ensure:
-        for fid in follower_ids:
-            ign_res = await db.execute(
-                select(UserUniverseIgnoredItem.tmdb_id, UserUniverseIgnoredItem.media_type)
+        target_tmdbs = list({it.tmdb_id for it in items_to_ensure if it.tmdb_id is not None})
+
+        # Propagação em lote para novos itens que seguidores dispensaram nas Recomendações
+        if new_items and settings.HIDDEN_SYNC_ENABLED:
+            try:
+                from app.recommendation.models import UserDismissedRecommendation
+                now_utc = datetime.now(timezone.utc)
+                new_tmdbs = list({it.tmdb_id for it in new_items if it.tmdb_id is not None})
+                new_pair_set = {(it.tmdb_id, it.media_type) for it in new_items}
+                if new_tmdbs:
+                    dis_rows_res = await db.execute(
+                        select(
+                            UserDismissedRecommendation.user_id,
+                            UserDismissedRecommendation.tmdb_id,
+                            UserDismissedRecommendation.media_type,
+                        ).where(
+                            UserDismissedRecommendation.user_id.in_(follower_ids),
+                            UserDismissedRecommendation.tmdb_id.in_(new_tmdbs),
+                            UserDismissedRecommendation.expires_at > now_utc,
+                        )
+                    )
+                    prop_vals = [
+                        {
+                            "id": uuid4(),
+                            "user_id": uid,
+                            "universe_id": universe.id,
+                            "tmdb_id": tid,
+                            "media_type": mtype or "movie",
+                            "origin": "recommendation",
+                        }
+                        for uid, tid, mtype in dis_rows_res.all()
+                        if (tid, mtype or "movie") in new_pair_set
+                    ]
+                    if prop_vals:
+                        await db.execute(
+                            pg_insert(UserUniverseIgnoredItem)
+                            .values(prop_vals)
+                            .on_conflict_do_nothing(constraint="uq_user_universe_ignored_item")
+                        )
+                        await db.commit()
+            except Exception as prop_err:
+                logger.warning(f"[Universes] Falha ao propagar dismisses em sync_universe_from_sources: {prop_err}")
+
+        # Elimina N+1: 3 queries batch no total para todos os seguidores
+        ign_res = await db.execute(
+            select(
+                UserUniverseIgnoredItem.user_id,
+                UserUniverseIgnoredItem.tmdb_id,
+                UserUniverseIgnoredItem.media_type,
+            ).where(
+                UserUniverseIgnoredItem.universe_id == universe.id,
+                UserUniverseIgnoredItem.user_id.in_(follower_ids),
+            )
+        )
+        ignored_by_user: Dict[UUID, Set[Tuple[int, str]]] = {}
+        for uid, tid, mtype in ign_res.all():
+            ignored_by_user.setdefault(uid, set()).add((tid, mtype))
+
+        existing_by_user: Dict[UUID, Set[Tuple[int, str]]] = {}
+        if target_tmdbs:
+            u_list_res = await db.execute(
+                select(UserListItem.user_id, Media.tmdb_id, Media.media_type)
+                .join(Media, UserListItem.media_id == Media.id)
                 .where(
-                    UserUniverseIgnoredItem.user_id == fid,
-                    UserUniverseIgnoredItem.universe_id == universe.id,
+                    UserListItem.user_id.in_(follower_ids),
+                    Media.tmdb_id.in_(target_tmdbs),
                 )
             )
-            u_ignored_pairs = {(r[0], r[1]) for r in ign_res.all()}
+            for uid, tid, mtype in u_list_res.all():
+                existing_by_user.setdefault(uid, set()).add((tid, mtype))
 
-            u_list_res = await db.execute(
-                select(Media.tmdb_id, Media.media_type)
-                .join(UserListItem, UserListItem.media_id == Media.id)
-                .where(UserListItem.user_id == fid)
-            )
-            u_existing_pairs = {(r[0], r[1]) for r in u_list_res.all()}
+        pending_by_user: Dict[UUID, List[UniverseItem]] = {}
+        needed_pairs: Set[Tuple[int, str]] = set()
+        for fid in follower_ids:
+            u_ignored = ignored_by_user.get(fid, set())
+            u_existing = existing_by_user.get(fid, set())
             u_to_add = [
                 it for it in items_to_ensure
-                if (it.tmdb_id, it.media_type) not in u_existing_pairs
-                and (it.tmdb_id, it.media_type) not in u_ignored_pairs
+                if (it.tmdb_id, it.media_type) not in u_existing
+                and (it.tmdb_id, it.media_type) not in u_ignored
             ]
             if u_to_add:
-                tmdbs = [it.tmdb_id for it in u_to_add]
-                m_stmt = select(Media).where(Media.tmdb_id.in_(tmdbs))
-                m_res = await db.execute(m_stmt)
-                existing_medias = {(m.tmdb_id, m.media_type): m for m in m_res.scalars().all()}
-
-                new_medias = []
+                pending_by_user[fid] = u_to_add
                 for it in u_to_add:
-                    pair = (it.tmdb_id, it.media_type)
-                    media_obj = existing_medias.get(pair)
-                    if not media_obj:
-                        media_obj = Media(
-                            tmdb_id=it.tmdb_id,
-                            media_type=it.media_type,
-                            title=it.title,
-                            poster_path=it.poster_path,
-                            backdrop_path=it.backdrop_path,
-                            release_date=it.release_date,
-                            collection_name=it.collection_name,
-                            universe_key=universe.universe_key,
-                            universe_name=universe.name,
-                        )
-                        db.add(media_obj)
-                        existing_medias[pair] = media_obj
-                        new_medias.append(media_obj)
-                    else:
-                        if not media_obj.universe_key:
-                            media_obj.universe_key = universe.universe_key
-                            media_obj.universe_name = universe.name
+                    needed_pairs.add((it.tmdb_id, it.media_type))
 
-                if new_medias:
-                    await db.flush()
+        if pending_by_user:
+            needed_tmdbs = list({tid for tid, _ in needed_pairs})
+            m_res = await db.execute(select(Media).where(Media.tmdb_id.in_(needed_tmdbs)))
+            existing_medias: Dict[Tuple[int, str], Media] = {
+                (m.tmdb_id, m.media_type): m for m in m_res.scalars().all()
+            }
 
-                enriched_ids = []
+            new_medias: List[Media] = []
+            items_by_pair: Dict[Tuple[int, str], UniverseItem] = {}
+            for u_to_add in pending_by_user.values():
+                for it in u_to_add:
+                    items_by_pair.setdefault((it.tmdb_id, it.media_type), it)
+
+            from app.recommendation.content_tier import classify_content
+            for pair, it in items_by_pair.items():
+                media_obj = existing_medias.get(pair)
+                if not media_obj:
+                    media_obj = Media(
+                        tmdb_id=it.tmdb_id,
+                        media_type=it.media_type,
+                        title=it.title,
+                        poster_path=it.poster_path,
+                        backdrop_path=it.backdrop_path,
+                        release_date=it.release_date,
+                        collection_name=it.collection_name,
+                        universe_key=universe.universe_key,
+                        universe_name=universe.name,
+                    )
+                    fmt, tier = classify_content(media_obj)
+                    media_obj.content_format = fmt
+                    media_obj.content_tier = tier
+                    db.add(media_obj)
+                    existing_medias[pair] = media_obj
+                    new_medias.append(media_obj)
+                else:
+                    if not media_obj.universe_key:
+                        media_obj.universe_key = universe.universe_key
+                        media_obj.universe_name = universe.name
+                    if getattr(media_obj, "content_tier", None) is None:
+                        fmt, tier = classify_content(media_obj)
+                        media_obj.content_format = fmt
+                        media_obj.content_tier = tier
+
+            if new_medias:
+                await db.flush()
+
+            enriched_by_user: Dict[UUID, List[UUID]] = {}
+            for fid, u_to_add in pending_by_user.items():
+                user_enriched: List[UUID] = []
                 for it in u_to_add:
                     pair = (it.tmdb_id, it.media_type)
                     media_obj = existing_medias[pair]
@@ -3014,16 +3280,18 @@ async def sync_universe_from_sources(
 
                     is_rel = is_date_released(it.release_date)
                     final_status = "plan_to_watch" if is_rel else "upcoming"
-
-                    user_list_item = UserListItem(
-                        user_id=fid,
-                        media_id=media_obj.id,
-                        status=final_status,
+                    db.add(
+                        UserListItem(
+                            user_id=fid,
+                            media_id=media_obj.id,
+                            status=final_status,
+                        )
                     )
-                    db.add(user_list_item)
-                    enriched_ids.append(media_obj.id)
+                    user_enriched.append(media_obj.id)
+                enriched_by_user[fid] = user_enriched
 
-                await db.commit()
+            await db.commit()
+            for fid, enriched_ids in enriched_by_user.items():
                 invalidate_user_stats_cache(str(fid))
                 if enriched_ids:
                     asyncio.create_task(_background_enrich_universe_follow(str(fid), enriched_ids))

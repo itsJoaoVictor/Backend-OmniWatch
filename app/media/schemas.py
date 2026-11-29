@@ -26,6 +26,8 @@ class MediaBase(BaseModel):
     collection_name: Optional[str] = None
     universe_key: Optional[str] = None
     universe_name: Optional[str] = None
+    content_format: Optional[str] = None
+    content_tier: Optional[str] = None
 
 class MediaCreate(MediaBase):
     pass
@@ -47,6 +49,8 @@ class MediaResponse(BaseModel):
     collection_name: Optional[str] = None
     universe_key: Optional[str] = None
     universe_name: Optional[str] = None
+    content_format: Optional[str] = None
+    content_tier: Optional[str] = None
     created_at: datetime
     updated_at: datetime
 
