@@ -881,6 +881,7 @@ async def list_dismissed_recommendations_endpoint(
         tids = [it.tmdb_id for it in items if getattr(it, "tmdb_id", None)]
         if tids:
             try:
+                from app.universes.models import UniverseItem
                 u_uuid = uuid.UUID(str(current_user_id))
                 u_stmt = (
                     select(
@@ -889,13 +890,6 @@ async def list_dismissed_recommendations_endpoint(
                         Universe.name,
                     )
                     .join(Universe, Universe.id == UserUniverseIgnoredItem.universe_id)
-                    .join(
-                        UserUniverse,
-                        and_(
-                            UserUniverse.universe_id == Universe.id,
-                            UserUniverse.user_id == u_uuid,
-                        ),
-                    )
                     .where(
                         UserUniverseIgnoredItem.user_id == u_uuid,
                         UserUniverseIgnoredItem.tmdb_id.in_(tids),
@@ -903,6 +897,19 @@ async def list_dismissed_recommendations_endpoint(
                 )
                 u_res = await db.execute(u_stmt)
                 for mtype, tid, uname in u_res.all():
+                    if uname:
+                        key = (mtype or "movie", tid)
+                        names = hidden_map.setdefault(key, [])
+                        if uname not in names:
+                            names.append(uname)
+
+                ui_stmt = (
+                    select(UniverseItem.media_type, UniverseItem.tmdb_id, Universe.name)
+                    .join(Universe, Universe.id == UniverseItem.universe_id)
+                    .where(UniverseItem.tmdb_id.in_(tids))
+                )
+                ui_res = await db.execute(ui_stmt)
+                for mtype, tid, uname in ui_res.all():
                     if uname:
                         key = (mtype or "movie", tid)
                         names = hidden_map.setdefault(key, [])

@@ -2474,9 +2474,7 @@ async def _sync_universe_ignore_cross_effects(
     if is_ignored:
         other_stmt = (
             select(UniverseItem.universe_id)
-            .join(UserUniverse, UserUniverse.universe_id == UniverseItem.universe_id)
             .where(
-                UserUniverse.user_id == user_id,
                 UniverseItem.universe_id != universe_id,
                 UniverseItem.tmdb_id == tmdb_id,
                 UniverseItem.media_type == media_type,
@@ -2500,7 +2498,9 @@ async def _sync_universe_ignore_cross_effects(
             await db.execute(
                 pg_insert(UserUniverseIgnoredItem)
                 .values(vals)
-                .on_conflict_do_nothing(constraint="uq_user_universe_ignored_item")
+                .on_conflict_do_nothing(
+                    index_elements=["user_id", "universe_id", "tmdb_id", "media_type"]
+                )
             )
             await db.commit()
             changed_cross = True
@@ -2696,10 +2696,15 @@ async def get_universe_status(
         UserUniverseIgnoredItem.universe_id == universe.id,
     )
     ign_res = await db.execute(ign_stmt)
-    ignored_count = len(ign_res.scalars().all())
-    active_items = max(0, len(universe.items) - ignored_count)
+    universe_pairs = {(it.tmdb_id, it.media_type) for it in universe.items}
+    ignored_pairs_status = {
+        (x.tmdb_id, x.media_type)
+        for x in ign_res.scalars().all()
+        if (x.tmdb_id, x.media_type) in universe_pairs
+    }
 
     all_tmdbs = [item.tmdb_id for item in universe.items]
+    watched_pairs: Set[Tuple[int, str]] = set()
     watched_count = 0
     if all_tmdbs:
         w_stmt = (
@@ -2717,6 +2722,22 @@ async def get_universe_status(
         w_res = await db.execute(w_stmt)
         watched_pairs = {(r[0], r[1]) for r in w_res.all()}
         watched_count = sum(1 for item in universe.items if (item.tmdb_id, item.media_type) in watched_pairs)
+
+        if settings.HIDDEN_SYNC_ENABLED:
+            from app.recommendation.models import UserDismissedRecommendation
+            now_utc = datetime.now(timezone.utc)
+            dis_res = await db.execute(
+                select(UserDismissedRecommendation.tmdb_id, UserDismissedRecommendation.media_type).where(
+                    UserDismissedRecommendation.user_id == user_id,
+                    UserDismissedRecommendation.expires_at > now_utc,
+                    UserDismissedRecommendation.tmdb_id.in_(all_tmdbs),
+                )
+            )
+            dis_pairs = {(r[0], r[1] or "movie") for r in dis_res.all()}
+            ignored_pairs_status |= ((dis_pairs & universe_pairs) - watched_pairs)
+
+    ignored_count = len(ignored_pairs_status)
+    active_items = max(0, len(universe.items) - ignored_count)
 
     return UniverseStatusResponse(
         is_following=uc is not None,
@@ -2836,6 +2857,50 @@ async def _build_universe_detail_response(
         asyncio.create_task(_bg_resolve_non_latin(universe.id, non_latin_items))
 
     canonical_items = [it for it in universe.items if not _check_is_recap(it.title, None, None, it.media_type)]
+    canonical_pairs = {(it.tmdb_id, it.media_type) for it in canonical_items}
+
+    # Auto-healing de obras dispensadas nas Recomendações que ainda não estavam gravadas em user_universe_ignored_items
+    # (ex.: universo ainda não seguido ou criado após o dismiss)
+    if settings.HIDDEN_SYNC_ENABLED and dismissed_pairs:
+        missing_dismissed: List[Tuple[int, str]] = []
+        for d_pair in (dismissed_pairs & canonical_pairs):
+            if d_pair in ignored_pairs:
+                continue
+            uli_t = user_items_by_pair.get(d_pair)
+            st = uli_t[0].status if uli_t else None
+            rt = uli_t[0].rating if uli_t else None
+            is_protected = st in ("completed", "watched", "watching", "dropped") or (rt is not None and rt > 0)
+            if not is_protected:
+                missing_dismissed.append(d_pair)
+                ignored_pairs.add(d_pair)
+                ignored_origins[d_pair] = "recommendation"
+
+        if missing_dismissed:
+            try:
+                heal_vals = [
+                    {
+                        "id": uuid4(),
+                        "user_id": user_id,
+                        "universe_id": universe.id,
+                        "tmdb_id": tid,
+                        "media_type": mtype,
+                        "origin": "recommendation",
+                    }
+                    for tid, mtype in missing_dismissed
+                ]
+                await db.execute(
+                    pg_insert(UserUniverseIgnoredItem)
+                    .values(heal_vals)
+                    .on_conflict_do_nothing(
+                        index_elements=["user_id", "universe_id", "tmdb_id", "media_type"]
+                    )
+                )
+                await db.commit()
+            except Exception as heal_err:
+                logger.warning(
+                    f"[Universes] Falha no auto-heal de ocultos via recomendação em {universe.universe_key}: {heal_err}"
+                )
+
     sorted_items = sorted(canonical_items, key=lambda x: x.release_date or "9999-12-31")
     for item in sorted_items:
         pair = (item.tmdb_id, item.media_type)
@@ -2878,7 +2943,7 @@ async def _build_universe_detail_response(
         )
 
     total_items = len(sorted_items)
-    ignored_items_count = len(ignored_pairs)
+    ignored_items_count = len(ignored_pairs & canonical_pairs)
     active_items = max(0, total_items - ignored_items_count)
 
     personal_pct = (
@@ -3174,7 +3239,9 @@ async def sync_universe_from_sources(
                         await db.execute(
                             pg_insert(UserUniverseIgnoredItem)
                             .values(prop_vals)
-                            .on_conflict_do_nothing(constraint="uq_user_universe_ignored_item")
+                            .on_conflict_do_nothing(
+                                index_elements=["user_id", "universe_id", "tmdb_id", "media_type"]
+                            )
                         )
                         await db.commit()
             except Exception as prop_err:

@@ -820,24 +820,36 @@ async def dismiss_recommendation(
         )
         db.add(dismissed)
 
-    # 2.1 Write-through para universos seguidos que contêm esta obra (ON CONFLICT DO NOTHING preserva origin='universe')
+    # 2.1 Write-through para todos os universos conhecidos que contêm esta obra (seguidos ou não)
+    #     Usa index_elements no ON CONFLICT para preservar origin='universe' sem depender do nome da constraint
     hidden_in_universes: List[str] = []
+    removed_untouched_from_library = False
     if settings.HIDDEN_SYNC_ENABLED:
         try:
             from app.universes.models import Universe, UniverseItem, UserUniverse, UserUniverseIgnoredItem
             u_stmt = (
-                select(Universe.id, Universe.name)
+                select(Universe.id, Universe.name, UserUniverse.id)
                 .join(UniverseItem, UniverseItem.universe_id == Universe.id)
-                .join(UserUniverse, UserUniverse.universe_id == Universe.id)
+                .outerjoin(
+                    UserUniverse,
+                    and_(UserUniverse.universe_id == Universe.id, UserUniverse.user_id == u_uuid),
+                )
                 .where(
-                    UserUniverse.user_id == u_uuid,
                     UniverseItem.tmdb_id == tmdb_id,
                     UniverseItem.media_type == media_type,
                 )
             )
             u_res = await db.execute(u_stmt)
-            matched_universes = u_res.all()
-            if matched_universes:
+            matched_rows = u_res.all()
+            if matched_rows:
+                matched_by_id: Dict[uuid.UUID, Tuple[str, bool]] = {}
+                for row in matched_rows:
+                    uid = row[0]
+                    uname = row[1] or ""
+                    is_fol = bool(row[2]) if len(row) > 2 else False
+                    prev = matched_by_id.get(uid)
+                    matched_by_id[uid] = (uname or (prev[0] if prev else ""), is_fol or (prev[1] if prev else False))
+
                 values_to_insert = [
                     {
                         "id": uuid.uuid4(),
@@ -847,23 +859,63 @@ async def dismiss_recommendation(
                         "media_type": media_type,
                         "origin": "recommendation",
                     }
-                    for uid, _ in matched_universes
+                    for uid in matched_by_id.keys()
                 ]
                 ins_stmt = (
                     pg_insert(UserUniverseIgnoredItem)
                     .values(values_to_insert)
-                    .on_conflict_do_nothing(constraint="uq_user_universe_ignored_item")
+                    .on_conflict_do_nothing(
+                        index_elements=["user_id", "universe_id", "tmdb_id", "media_type"]
+                    )
                 )
                 await db.execute(ins_stmt)
+
                 seen_names: Set[str] = set()
-                for _, uname in matched_universes:
+                any_followed = False
+                for uname, is_fol in matched_by_id.values():
+                    if is_fol:
+                        any_followed = True
                     if uname and uname not in seen_names:
                         seen_names.add(uname)
                         hidden_in_universes.append(uname)
+
+                # Se seguia algum universo e a obra estava apenas em plan_to_watch/upcoming sem progresso, remove da biblioteca
+                if any_followed:
+                    from sqlalchemy.orm import selectinload as _selectinload
+                    from app.tracking.models import UserListItem
+                    from app.media.models import Media as _Media
+                    li_res = await db.execute(
+                        select(UserListItem)
+                        .join(_Media, UserListItem.media_id == _Media.id)
+                        .options(_selectinload(UserListItem.episodes))
+                        .where(
+                            UserListItem.user_id == u_uuid,
+                            _Media.tmdb_id == tmdb_id,
+                            _Media.media_type == media_type,
+                        )
+                    )
+                    li_obj = li_res.scalars().first()
+                    if li_obj and li_obj.status in ("plan_to_watch", "upcoming"):
+                        has_prog = (
+                            bool(li_obj.rating and li_obj.rating > 0)
+                            or bool(li_obj.is_favorite)
+                            or bool(li_obj.rewatch_count and li_obj.rewatch_count > 0)
+                            or bool(li_obj.episodes_watched_count and li_obj.episodes_watched_count > 0)
+                            or bool(li_obj.episodes)
+                        )
+                        if not has_prog:
+                            await db.delete(li_obj)
+                            removed_untouched_from_library = True
         except Exception as e:
             logger.warning(f"[RECS-SERVICE] Falha ao propagar dismiss para universos de {user_id}: {e}")
 
     await db.commit()
+    if removed_untouched_from_library:
+        try:
+            from app.tracking.services import invalidate_user_stats_cache
+            invalidate_user_stats_cache(str(user_id))
+        except Exception:
+            pass
     await db.refresh(dismissed)
     setattr(dismissed, "_hidden_in_universes", hidden_in_universes)
 
@@ -936,7 +988,7 @@ async def undismiss_recommendation_detailed(
             auto_add_types: Dict[str, uuid.UUID] = {}
             for ign_row, univ, user_univ in ign_rows:
                 await db.delete(ign_row)
-                if user_univ is not None and univ and univ.name and univ.name not in seen_univ_names:
+                if univ and univ.name and univ.name not in seen_univ_names:
                     seen_univ_names.add(univ.name)
                     restored_universes.append(univ.name)
                 if user_univ is not None and user_univ.auto_add:
