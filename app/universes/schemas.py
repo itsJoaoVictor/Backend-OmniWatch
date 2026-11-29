@@ -110,8 +110,14 @@ class UniverseSuggestionResponse(BaseModel):
     poster_path: Optional[str] = None
     backdrop_path: Optional[str] = None
     total_items: int
+    active_items: int = 0
+    watched_items: int = 0
+    ignored_items_count: int = 0
+    personal_completion_percentage: float = 0.0
     movies_count: int = 0
     tv_count: int = 0
+    active_movies_count: int = 0
+    active_tv_count: int = 0
     collections_count: int = 0
     items_in_list: int
     matched_titles: List[str] = []

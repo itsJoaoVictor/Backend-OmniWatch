@@ -1593,7 +1593,217 @@ async def generate_user_universe_suggestions(
     )
     final_res = await db.execute(final_stmt)
     suggestions = final_res.scalars().all()
-    return [UniverseSuggestionResponse.model_validate(s) for s in suggestions]
+    return await _build_enriched_suggestion_responses(db, user_id, list(suggestions))
+
+
+async def _build_enriched_suggestion_responses(
+    db: AsyncSession,
+    user_id: UUID,
+    suggestions: List[UserUniverseSuggestion],
+) -> List[UniverseSuggestionResponse]:
+    """
+    Cruza em lote (O(1) queries, 0 chamadas externas) as sugestões de universos com:
+    - O catálogo canônico já persistido em `Universe` (se existir) ou `discovered_members`
+    - As obras ocultadas pelo usuário (`UserUniverseIgnoredItem` + `UserDismissedRecommendation`)
+    - O progresso real de obras assistidas (`watched_items`) vs. na lista (`items_in_list`)
+    Garante paridade 100% exata entre o card de sugestão e a tela `/universe/{key}`.
+    """
+    if not suggestions:
+        return []
+
+    univ_res = await db.execute(select(Universe).options(selectinload(Universe.items)))
+    all_universes = univ_res.scalars().all()
+    univ_by_key: Dict[str, Universe] = {}
+    for u in all_universes:
+        univ_by_key[u.universe_key] = u
+        for sk in (u.source_keys or []):
+            univ_by_key.setdefault(sk, u)
+
+    members_by_sugg_id: Dict[UUID, Tuple[Optional[UUID], List[Tuple[int, str, str]]]] = {}
+    all_tmdbs: Set[int] = set()
+    for s in suggestions:
+        matched_u = univ_by_key.get(s.universe_key)
+        if not matched_u:
+            for sk in (s.source_keys or []):
+                if sk in univ_by_key:
+                    matched_u = univ_by_key[sk]
+                    break
+
+        tuples: List[Tuple[int, str, str]] = []
+        seen_p: Set[Tuple[int, str]] = set()
+        if matched_u and matched_u.items:
+            for it in matched_u.items:
+                if _check_is_recap(it.title, None, None, it.media_type):
+                    continue
+                pair = (it.tmdb_id, it.media_type)
+                if pair not in seen_p:
+                    seen_p.add(pair)
+                    tuples.append((it.tmdb_id, it.media_type, it.title or ""))
+                    all_tmdbs.add(it.tmdb_id)
+            members_by_sugg_id[s.id] = (matched_u.id, tuples)
+        else:
+            for m in (s.discovered_members or []):
+                tid = m.get("tmdb_id")
+                mtype = m.get("media_type", "movie")
+                mtitle = m.get("title") or ""
+                if not tid or _check_is_recap(mtitle, m.get("overview"), m.get("keywords_list") or m.get("keywords"), mtype):
+                    continue
+                pair = (int(tid), mtype)
+                if pair not in seen_p:
+                    seen_p.add(pair)
+                    tuples.append((int(tid), mtype, mtitle))
+                    all_tmdbs.add(int(tid))
+            members_by_sugg_id[s.id] = (matched_u.id if matched_u else None, tuples)
+
+    user_media_info: Dict[Tuple[int, str], Dict[str, Any]] = {}
+    ignored_by_univ: Dict[UUID, Set[Tuple[int, str]]] = {}
+    ignored_any_univ: Set[Tuple[int, str]] = set()
+    dismissed_pairs: Set[Tuple[int, str]] = set()
+
+    if all_tmdbs:
+        li_res = await db.execute(
+            select(
+                Media.tmdb_id,
+                Media.media_type,
+                Media.title,
+                UserListItem.status,
+                UserListItem.rating,
+            )
+            .join(UserListItem, UserListItem.media_id == Media.id)
+            .where(
+                UserListItem.user_id == user_id,
+                Media.tmdb_id.in_(all_tmdbs),
+            )
+        )
+        for tid, mtype, mtitle, st, rt in li_res.all():
+            user_media_info[(tid, mtype)] = {
+                "title": mtitle,
+                "status": st,
+                "rating": rt,
+            }
+
+        ign_res = await db.execute(
+            select(
+                UserUniverseIgnoredItem.universe_id,
+                UserUniverseIgnoredItem.tmdb_id,
+                UserUniverseIgnoredItem.media_type,
+            ).where(
+                UserUniverseIgnoredItem.user_id == user_id,
+                UserUniverseIgnoredItem.tmdb_id.in_(all_tmdbs),
+            )
+        )
+        for uid, tid, mtype in ign_res.all():
+            pair = (tid, mtype)
+            ignored_by_univ.setdefault(uid, set()).add(pair)
+            ignored_any_univ.add(pair)
+
+        if settings.HIDDEN_SYNC_ENABLED:
+            from app.recommendation.models import UserDismissedRecommendation
+            now_utc = datetime.now(timezone.utc)
+            dis_res = await db.execute(
+                select(
+                    UserDismissedRecommendation.tmdb_id,
+                    UserDismissedRecommendation.media_type,
+                ).where(
+                    UserDismissedRecommendation.user_id == user_id,
+                    UserDismissedRecommendation.expires_at > now_utc,
+                    UserDismissedRecommendation.tmdb_id.in_(all_tmdbs),
+                )
+            )
+            dismissed_pairs = {(r[0], r[1] or "movie") for r in dis_res.all()}
+
+    out: List[UniverseSuggestionResponse] = []
+    for s in suggestions:
+        u_id, tuples = members_by_sugg_id.get(s.id, (None, []))
+        if not tuples:
+            base = UniverseSuggestionResponse.model_validate(s)
+            base.active_items = base.total_items
+            base.active_movies_count = base.movies_count
+            base.active_tv_count = base.tv_count
+            out.append(base)
+            continue
+
+        canonical_pairs = {(tid, mtype) for tid, mtype, _ in tuples}
+        raw_ignored = ignored_by_univ.get(u_id, set()) if u_id else ignored_any_univ
+
+        effective_dismissed: Set[Tuple[int, str]] = set()
+        for d_pair in (dismissed_pairs & canonical_pairs):
+            info = user_media_info.get(d_pair)
+            st = info["status"] if info else None
+            rt = info["rating"] if info else None
+            is_protected = st in ("completed", "watched", "watching", "dropped") or (rt is not None and rt > 0)
+            if not is_protected:
+                effective_dismissed.add(d_pair)
+
+        ignored_for_u = (raw_ignored | effective_dismissed) & canonical_pairs
+        active_pairs = canonical_pairs - ignored_for_u
+
+        total_items = len(canonical_pairs)
+        ignored_count = len(ignored_for_u)
+        active_items = len(active_pairs)
+        movies_total = sum(1 for (_, mtype) in canonical_pairs if mtype == "movie")
+        tv_total = sum(1 for (_, mtype) in canonical_pairs if mtype == "tv")
+        active_movies = sum(1 for (_, mtype) in active_pairs if mtype == "movie")
+        active_tv = sum(1 for (_, mtype) in active_pairs if mtype == "tv")
+
+        watched_count = 0
+        in_list_count = 0
+        watched_titles: List[str] = []
+        other_list_titles: List[str] = []
+
+        for tid, mtype, fallback_title in tuples:
+            pair = (tid, mtype)
+            if pair not in active_pairs:
+                continue
+            info = user_media_info.get(pair)
+            if not info:
+                continue
+            in_list_count += 1
+            st = info["status"]
+            rt = info["rating"]
+            t_str = info["title"] or fallback_title
+            is_w = st in ("completed", "watched") or (rt is not None and rt > 0)
+            if is_w:
+                watched_count += 1
+                if t_str and t_str not in watched_titles:
+                    watched_titles.append(t_str)
+            else:
+                if t_str and t_str not in other_list_titles and t_str not in watched_titles:
+                    other_list_titles.append(t_str)
+
+        personal_pct = (
+            round((watched_count / active_items) * 100, 1)
+            if active_items > 0
+            else 0.0
+        )
+
+        resp = UniverseSuggestionResponse(
+            id=s.id,
+            universe_key=s.universe_key,
+            name=s.name,
+            overview=s.overview,
+            poster_path=s.poster_path,
+            backdrop_path=s.backdrop_path,
+            total_items=total_items,
+            active_items=active_items,
+            watched_items=watched_count,
+            ignored_items_count=ignored_count,
+            personal_completion_percentage=personal_pct,
+            movies_count=movies_total,
+            tv_count=tv_total,
+            active_movies_count=active_movies,
+            active_tv_count=active_tv,
+            collections_count=s.collections_count,
+            items_in_list=in_list_count,
+            matched_titles=(watched_titles + other_list_titles),
+            is_dismissed=s.is_dismissed,
+            is_reactivated=s.is_reactivated,
+            reactivation_reason=s.reactivation_reason,
+            created_at=s.created_at,
+        )
+        out.append(resp)
+
+    return out
 
 
 async def get_cached_user_universe_suggestions(
@@ -1679,7 +1889,7 @@ async def get_cached_user_universe_suggestions(
         if unscanned_res.scalars().first() is not None:
             schedule_universe_suggestions_scan(str(user_id), debounce_seconds=0.5)
 
-    return [UniverseSuggestionResponse.model_validate(s) for s in suggestions]
+    return await _build_enriched_suggestion_responses(db, user_id, list(suggestions))
 
 
 async def dismiss_universe_suggestion(db: AsyncSession, user_id: UUID, universe_key: str) -> bool:
@@ -1776,7 +1986,7 @@ async def get_dismissed_universe_suggestions(
     )
     res = await db.execute(stmt)
     suggestions = [s for s in res.scalars().all() if s.universe_key not in followed_keys]
-    return [UniverseSuggestionResponse.model_validate(s) for s in suggestions]
+    return await _build_enriched_suggestion_responses(db, user_id, suggestions)
 
 
 async def _discover_single_universe_by_key(
