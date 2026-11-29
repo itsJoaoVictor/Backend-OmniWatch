@@ -28,11 +28,14 @@ from app.recommendation.service import (
     compute_and_save_user_recommendations,
     schedule_recommendation_computation,
     refresh_explore_media_batch,
+    ensure_explore_minimum_items,
     dismiss_recommendation,
     undismiss_recommendation,
     get_user_dismissed_records,
     get_active_dismissed_tmdb_ids,
     MAX_STALE_SECONDS,
+    EXPLORE_TARGET_PER_TYPE,
+    EXPLORE_MIN_PER_TYPE,
     sanitize_recommendation_item,
     sanitize_recommendation_list,
     check_is_bloated,
@@ -157,6 +160,19 @@ async def get_explore_recommendations(
         # Filtragem dinâmica defensiva: garante que nenhuma obra na lista do usuário seja exibida
         if seen_ids and items:
             items = [it for it in items if it.get("id") not in seen_ids and it.get("tmdb_id") not in seen_ids]
+
+        if not persona_id and record is not None:
+            items, still_below_min = await ensure_explore_minimum_items(
+                db=db,
+                user_id=current_user_id,
+                record=record,
+                explore_items=items,
+                seen_ids=seen_ids,
+                target_per_type=EXPLORE_TARGET_PER_TYPE,
+                min_per_type=EXPLORE_MIN_PER_TYPE,
+            )
+            if still_below_min:
+                schedule_recommendation_computation(current_user_id, force=True)
 
         if persona_id:
             personas = record.personas_items if record else []
@@ -417,7 +433,20 @@ async def get_explore_feed(
 
         up_movies = [it for it in (upcoming.get("movies") or []) if it.get("id") not in seen_ids and it.get("tmdb_id") not in seen_ids and str(it.get("release_date") or "").strip() >= today_str]
         up_tv = [it for it in (upcoming.get("tv") or upcoming.get("series") or []) if it.get("id") not in seen_ids and it.get("tmdb_id") not in seen_ids and str(it.get("first_air_date") or it.get("release_date") or "").strip() >= today_str]
-        
+
+        # Reposição síncrona rápida (< 25ms) se Filmes ou Séries caíram abaixo do alvo após filtragem de vistos
+        explore_below_min = False
+        if record is not None and bool(seen_ids):
+            explore, explore_below_min = await ensure_explore_minimum_items(
+                db=db,
+                user_id=current_user_id,
+                record=record,
+                explore_items=explore,
+                seen_ids=seen_ids,
+                target_per_type=EXPLORE_TARGET_PER_TYPE,
+                min_per_type=EXPLORE_MIN_PER_TYPE,
+            )
+
         clean_explore = sanitize_recommendation_list(explore)
         clean_recent_vibe = sanitize_recommendation_list(recent_vibe)
         for p in personas:
@@ -433,12 +462,12 @@ async def get_explore_feed(
             from app.recommendation.profile_manager import user_has_recent_vibe_activity
             post_vibe_missing = await user_has_recent_vibe_activity(db, current_user_id, max_age_days=30.0)
 
-        if bool(seen_ids) and (not clean_explore or post_vibe_missing or not (clean_up_movies or clean_up_tv)):
+        if bool(seen_ids) and (not clean_explore or explore_below_min or post_vibe_missing or not (clean_up_movies or clean_up_tv)):
             uid_str = str(current_user_id)
             now_mono = time.monotonic()
             if now_mono - _incomplete_heal_timestamps.get(uid_str, 0.0) > 180.0:
                 _incomplete_heal_timestamps[uid_str] = now_mono
-                logger.info(f"[FEED-HEAL] Pós-filtro com seção vazia para {uid_str}; agendando recálculo forçado.")
+                logger.info(f"[FEED-HEAL] Pós-filtro com seção vazia ou abaixo do mínimo para {uid_str}; agendando recálculo forçado.")
                 schedule_recommendation_computation(current_user_id, force=True)
             is_stale = True
 
@@ -789,7 +818,7 @@ async def dismiss_recommendation_endpoint(
         except Exception as te:
             logger.warning(f"Erro ao registrar telemetria de dismiss: {te}")
 
-        _seen_ids_cache.delete_prefix(str(current_user_id))
+        recommendations_seen_cache.delete_prefix(str(current_user_id))
 
         return {
             "status": "success",
@@ -817,7 +846,7 @@ async def undismiss_recommendation_endpoint(
             tmdb_id=payload.tmdb_id,
             media_type=payload.media_type
         )
-        _seen_ids_cache.delete_prefix(str(current_user_id))
+        recommendations_seen_cache.delete_prefix(str(current_user_id))
         return {
             "status": "success" if success else "not_found",
             "restored": success,

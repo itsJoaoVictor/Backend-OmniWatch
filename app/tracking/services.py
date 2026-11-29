@@ -593,6 +593,11 @@ async def add_to_list(db: AsyncSession, user_id: str, item: UserListItemCreate, 
         )
 
     invalidate_user_stats_cache(user_id)
+    try:
+        from app.core.cache import recommendations_seen_cache
+        recommendations_seen_cache.delete_prefix(str(user_id))
+    except Exception:
+        pass
     return saved_item
 
 async def _get_tv_released_episodes_and_status(tmdb_id: int, tv_data=None):
