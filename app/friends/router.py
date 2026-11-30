@@ -34,7 +34,9 @@ from app.friends.services import (
     get_received_recommendations,
     get_sent_recommendations,
     update_recommendation_status,
-    cancel_sent_recommendation
+    cancel_sent_recommendation,
+    archive_received_recommendation,
+    archive_dismissed_received_recommendations,
 )
 
 router = APIRouter(prefix="/friends", tags=["friends"])
@@ -220,6 +222,25 @@ async def update_status(
 ):
     u_uuid = parse_uuid(current_user_id)
     return await update_recommendation_status(db, u_uuid, recommendation_id, payload.status)
+
+
+@router.delete("/recommendations/received/dismissed")
+async def clear_dismissed_received_recommendations(
+    current_user_id: str = Depends(get_current_user_id),
+    db: AsyncSession = Depends(get_db),
+):
+    u_uuid = parse_uuid(current_user_id)
+    return await archive_dismissed_received_recommendations(db, u_uuid)
+
+
+@router.delete("/recommendations/received/{recommendation_id}")
+async def delete_received_history_recommendation(
+    recommendation_id: uuid.UUID,
+    current_user_id: str = Depends(get_current_user_id),
+    db: AsyncSession = Depends(get_db),
+):
+    u_uuid = parse_uuid(current_user_id)
+    return await archive_received_recommendation(db, u_uuid, recommendation_id)
 
 
 @router.delete("/recommendations/{recommendation_id}")

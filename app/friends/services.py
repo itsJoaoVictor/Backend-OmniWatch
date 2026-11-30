@@ -962,7 +962,7 @@ async def get_received_recommendations(
     limit: int = 50,
     offset: int = 0
 ) -> List[FriendRecommendationResponse]:
-    # Reconcilia automaticamente indicações pendentes de títulos já presentes na lista do usuário
+    # Reconcilia automaticamente indicações pendentes ou dispensadas cujos títulos já estão na lista do usuário
     pending_in_list_stmt = (
         select(FriendRecommendation)
         .join(
@@ -981,7 +981,7 @@ async def get_received_recommendations(
         )
         .where(
             FriendRecommendation.recipient_id == current_user_id,
-            FriendRecommendation.status == "pending",
+            FriendRecommendation.status.in_(["pending", "dismissed"]),
         )
     )
     pending_in_list_res = await db.execute(pending_in_list_stmt)
@@ -993,7 +993,10 @@ async def get_received_recommendations(
 
     stmt = (
         select(FriendRecommendation)
-        .where(FriendRecommendation.recipient_id == current_user_id)
+        .where(
+            FriendRecommendation.recipient_id == current_user_id,
+            FriendRecommendation.recipient_archived.is_(False),
+        )
         .order_by(FriendRecommendation.created_at.desc())
     )
     if status_filter == "pending":
@@ -1093,6 +1096,8 @@ async def update_recommendation_status(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Indicação não encontrada.")
 
     rec.status = new_status
+    if new_status == "accepted":
+        rec.recipient_archived = False
     await db.commit()
     await db.refresh(rec)
 
@@ -1101,6 +1106,20 @@ async def update_recommendation_status(
 
     snd = users_dict.get(rec.sender_id)
     rcp = users_dict.get(rec.recipient_id)
+
+    media_res = await db.execute(
+        select(Media).where(Media.tmdb_id == rec.tmdb_id, Media.media_type == rec.media_type)
+    )
+    media = media_res.scalar_one_or_none()
+    user_list_status = None
+    if media:
+        uli_res = await db.execute(
+            select(UserListItem.status).where(
+                UserListItem.user_id == current_user_id,
+                UserListItem.media_id == media.id,
+            )
+        )
+        user_list_status = uli_res.scalar_one_or_none()
 
     return FriendRecommendationResponse(
         id=rec.id,
@@ -1116,8 +1135,8 @@ async def update_recommendation_status(
         status=rec.status,
         created_at=rec.created_at,
         updated_at=rec.updated_at,
-        in_user_list=False,
-        user_list_status=None
+        in_user_list=user_list_status is not None,
+        user_list_status=user_list_status
     )
 
 
@@ -1147,7 +1166,7 @@ async def get_sent_recommendations(
         )
         .where(
             FriendRecommendation.sender_id == current_user_id,
-            FriendRecommendation.status == "pending",
+            FriendRecommendation.status.in_(["pending", "dismissed"]),
         )
     )
     pending_in_list_res = await db.execute(pending_in_list_stmt)
@@ -1261,5 +1280,52 @@ async def cancel_sent_recommendation(
     await db.delete(rec)
     await db.commit()
     return {"message": "Indicação cancelada com sucesso.", "id": str(recommendation_id)}
+
+
+async def archive_received_recommendation(
+    db: AsyncSession,
+    current_user_id: uuid.UUID,
+    recommendation_id: uuid.UUID,
+) -> dict:
+    """Oculta unilateralmente um item do histórico de indicações recebidas sem apagar de Enviadas do remetente."""
+    stmt = select(FriendRecommendation).where(
+        FriendRecommendation.id == recommendation_id,
+        FriendRecommendation.recipient_id == current_user_id,
+    )
+    res = await db.execute(stmt)
+    rec = res.scalar_one_or_none()
+    if not rec:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Indicação não encontrada.")
+
+    if rec.status == "pending":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Aceite ou dispense a indicação antes de removê-la do histórico.",
+        )
+
+    rec.recipient_archived = True
+    await db.commit()
+    return {"message": "Item removido do histórico com sucesso.", "id": str(recommendation_id)}
+
+
+async def archive_dismissed_received_recommendations(
+    db: AsyncSession,
+    current_user_id: uuid.UUID,
+) -> dict:
+    """Oculta em lote todas as indicações dispensadas do histórico do destinatário."""
+    stmt = select(FriendRecommendation).where(
+        FriendRecommendation.recipient_id == current_user_id,
+        FriendRecommendation.status == "dismissed",
+        FriendRecommendation.recipient_archived.is_(False),
+    )
+    res = await db.execute(stmt)
+    recs = res.scalars().all()
+    if not recs:
+        return {"message": "Nenhuma indicação dispensada para limpar.", "archived_count": 0}
+
+    for rec in recs:
+        rec.recipient_archived = True
+    await db.commit()
+    return {"message": "Indicações dispensadas removidas do histórico.", "archived_count": len(recs)}
 
 

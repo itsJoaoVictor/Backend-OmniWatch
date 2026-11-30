@@ -1,5 +1,5 @@
 import uuid
-from sqlalchemy import Column, String, DateTime, Integer, Float, ForeignKey, UniqueConstraint, Index, func
+from sqlalchemy import Column, String, DateTime, Integer, Float, Boolean, ForeignKey, UniqueConstraint, Index, func
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import relationship
 from app.core.database import Base
@@ -37,6 +37,7 @@ class FriendRecommendation(Base):
     media_vote_average = Column(Float, nullable=True)
     message = Column(String(280), nullable=True)
     status = Column(String(20), server_default="pending", default="pending", nullable=False, index=True)  # pending, accepted, dismissed
+    recipient_archived = Column(Boolean, server_default="false", default=False, nullable=False)
     created_at = Column(DateTime(timezone=True), server_default=func.now(), index=True)
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
 

@@ -664,8 +664,12 @@ async def run_auto_migrations():
                   AND ui.content_format IS NULL
                   AND m.content_format IS NOT NULL;
             """))
+            await session.execute(text("""
+                ALTER TABLE friend_recommendations
+                ADD COLUMN IF NOT EXISTS recipient_archived BOOLEAN NOT NULL DEFAULT FALSE;
+            """))
             await session.commit()
-            logger.info("✅ [AutoMigrate] Colunas 'origin', 'content_format', 'content_tier' e índices validados.")
+            logger.info("✅ [AutoMigrate] Colunas 'origin', 'content_format', 'content_tier', 'recipient_archived' e índices validados.")
 
     except Exception as e:
         logger.error(f"❌ [AutoMigrate] Falha ao verificar DDL idempotente: {e}")
