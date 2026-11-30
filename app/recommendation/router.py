@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from typing import List, Any, Dict, Optional
 from app.core.database import get_db
 from app.core.cache import SimpleTTLCache, recommendations_seen_cache, match_breakdown_cache
+from app.core.rate_limit import limiter
 from app.auth.dependencies import get_current_user_id
 from app.users.models import User
 from app.recommendation.orchestrator import (
@@ -73,6 +74,16 @@ class RefreshExploreBatchRequest(BaseModel):
     media_type: str = "movie"
     exclude_ids: List[int] = []
     limit: int = 25
+
+class BatchScoreItemRequest(BaseModel):
+    tmdb_id: int
+    media_type: str = "movie"
+
+class BatchScoreRequest(BaseModel):
+    items: List[BatchScoreItemRequest]
+
+MAX_BATCH_SCORE_ITEMS = 50
+BATCH_TMDB_CONCURRENCY = 6
 
 _seen_ids_locks: Dict[str, asyncio.Lock] = {}
 _incomplete_heal_timestamps: Dict[str, float] = {}
@@ -532,19 +543,16 @@ async def refresh_explore_batch_endpoint(
         raise HTTPException(status_code=500, detail="Erro ao gerar novas sugestões.")
 
 
-async def _compute_item_score_bundle(
+async def _compute_loaded_user_item_score(
     media_type: str,
     tmdb_id: int,
-    current_user_id: str,
-    db: AsyncSession,
+    user: User,
+    user_list: List[Any],
+    active_personas: List[Dict[str, Any]],
+    cand_emb: Optional[List[float]],
+    lgbm_ranker: Any,
 ):
-    from sqlalchemy.future import select
-    user_result = await db.execute(select(User).where(User.id == current_user_id))
-    user = user_result.scalars().first()
-
-    if not user or not user.feature_vector:
-        return {"match_score": 0, "match_tags": [], "breakdown": None}, None
-
+    """Calcula a compatibilidade (OmniMatch + LightGBM + Raio-X) usando o contexto do usuário já carregado."""
     try:
         if media_type == "movie":
             tmdb_data = await fetch_movie_details(tmdb_id)
@@ -566,21 +574,6 @@ async def _compute_item_score_bundle(
         }
         candidate_vector = build_candidate_vector(candidate_obj)
 
-        # Check if we have local embedding
-        from app.media.models import Media as MediaModel
-        local_media = await db.execute(select(MediaModel).where(MediaModel.tmdb_id == tmdb_id, MediaModel.media_type == media_type))
-        local_media_obj = local_media.scalars().first()
-        cand_emb = local_media_obj.embedding if local_media_obj else None
-
-        active_personas = [p for p in user.taste_clusters if p.get("is_active", True)] if (user.taste_clusters and len(user.taste_clusters) > 1) else []
-
-        user_list = []
-        try:
-            from app.tracking.services import get_user_list
-            user_list = await get_user_list(db, user.id)
-        except Exception:
-            pass
-
         omni = compute_omnimatch_score(
             user_vector=user.feature_vector,
             candidate_vector=candidate_vector,
@@ -598,9 +591,7 @@ async def _compute_item_score_bundle(
         final_score = omni["match_score"]
         breakdown = omni.get("breakdown")
         try:
-            from app.recommendation.ranker import LightGBMRanker
-            lgbm_ranker = LightGBMRanker()
-            if lgbm_ranker.is_ready():
+            if lgbm_ranker is not None and lgbm_ranker.is_ready():
                 final_score = lgbm_ranker.predict_score(
                     user=user,
                     candidate=candidate_obj,
@@ -636,6 +627,7 @@ async def _compute_item_score_bundle(
             "match_score": final_score,
             "match_tags": omni["match_tags"],
             "is_preliminary": omni.get("is_preliminary", False),
+            "backdrop_path": getattr(tmdb_data, "backdrop_path", None),
             "breakdown": breakdown,
         }
         snapshot = (
@@ -651,8 +643,167 @@ async def _compute_item_score_bundle(
         )
         return payload, snapshot
     except Exception:
-        # Ignore errors if TMDB fetch fails
+        # Ignora falhas silenciosamente caso a busca externa ao TMDB não responda
         return {"match_score": 0, "match_tags": [], "breakdown": None}, None
+
+
+async def _compute_item_score_bundle(
+    media_type: str,
+    tmdb_id: int,
+    current_user_id: str,
+    db: AsyncSession,
+):
+    from sqlalchemy.future import select
+    user_result = await db.execute(select(User).where(User.id == current_user_id))
+    user = user_result.scalars().first()
+
+    if not user or not user.feature_vector:
+        return {"match_score": 0, "match_tags": [], "breakdown": None}, None
+
+    from app.media.models import Media as MediaModel
+    local_media = await db.execute(
+        select(MediaModel).where(MediaModel.tmdb_id == tmdb_id, MediaModel.media_type == media_type)
+    )
+    local_media_obj = local_media.scalars().first()
+    cand_emb = local_media_obj.embedding if local_media_obj else None
+
+    active_personas = (
+        [p for p in user.taste_clusters if p.get("is_active", True)]
+        if (user.taste_clusters and len(user.taste_clusters) > 1)
+        else []
+    )
+
+    user_list = []
+    try:
+        from app.tracking.services import get_user_list
+        user_list = await get_user_list(db, user.id)
+    except Exception:
+        pass
+
+    lgbm_ranker = None
+    try:
+        from app.recommendation.ranker import LightGBMRanker
+        lgbm_ranker = LightGBMRanker()
+    except Exception:
+        pass
+
+    return await _compute_loaded_user_item_score(
+        media_type=media_type,
+        tmdb_id=tmdb_id,
+        user=user,
+        user_list=user_list,
+        active_personas=active_personas,
+        cand_emb=cand_emb,
+        lgbm_ranker=lgbm_ranker,
+    )
+
+
+@router.post("/score/batch")
+@limiter.limit("30/minute")
+async def get_batch_item_scores(
+    request: Request,
+    payload: BatchScoreRequest,
+    current_user_id: str = Depends(get_current_user_id),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Calcula em lote o nível de compatibilidade e o Raio-X para múltiplos títulos (ex: aba Indicações de amigos),
+    reutilizando uma única consulta de perfil/lista do usuário e concorrência controlada no TMDB.
+    """
+    try:
+        if not payload.items:
+            return {"scores": {}}
+
+        unique_pairs: List[tuple[str, int]] = []
+        seen_pairs = set()
+        for item in payload.items:
+            if not item.tmdb_id or item.tmdb_id <= 0:
+                continue
+            normalized_type = "tv" if item.media_type == "tv" else "movie"
+            pair = (normalized_type, int(item.tmdb_id))
+            if pair not in seen_pairs:
+                seen_pairs.add(pair)
+                unique_pairs.append(pair)
+            if len(unique_pairs) >= MAX_BATCH_SCORE_ITEMS:
+                break
+
+        if not unique_pairs:
+            return {"scores": {}}
+
+        from sqlalchemy import and_, or_
+        from sqlalchemy.future import select
+        from sqlalchemy.orm import load_only
+        from app.media.models import Media as MediaModel
+
+        user_result = await db.execute(select(User).where(User.id == current_user_id))
+        user = user_result.scalars().first()
+        if not user or not user.feature_vector:
+            return {"scores": {}}
+
+        active_personas = (
+            [p for p in user.taste_clusters if p.get("is_active", True)]
+            if (user.taste_clusters and len(user.taste_clusters) > 1)
+            else []
+        )
+
+        user_list = []
+        try:
+            from app.tracking.services import get_user_list
+            user_list = await get_user_list(db, user.id)
+        except Exception:
+            pass
+
+        media_filters = [
+            and_(MediaModel.tmdb_id == tid, MediaModel.media_type == mtype)
+            for mtype, tid in unique_pairs
+        ]
+        media_res = await db.execute(
+            select(MediaModel)
+            .options(load_only(MediaModel.tmdb_id, MediaModel.media_type, MediaModel.embedding))
+            .where(or_(*media_filters))
+        )
+        embeddings_by_pair = {
+            (m.media_type, m.tmdb_id): m.embedding
+            for m in media_res.scalars().all()
+        }
+
+        lgbm_ranker = None
+        try:
+            from app.recommendation.ranker import LightGBMRanker
+            lgbm_ranker = LightGBMRanker()
+        except Exception:
+            pass
+
+        semaphore = asyncio.Semaphore(BATCH_TMDB_CONCURRENCY)
+
+        async def _score_one(mtype: str, tid: int):
+            async with semaphore:
+                item_payload, item_snapshot = await _compute_loaded_user_item_score(
+                    media_type=mtype,
+                    tmdb_id=tid,
+                    user=user,
+                    user_list=user_list,
+                    active_personas=active_personas,
+                    cand_emb=embeddings_by_pair.get((mtype, tid)),
+                    lgbm_ranker=lgbm_ranker,
+                )
+                return mtype, tid, item_payload, item_snapshot
+
+        scored_results = await asyncio.gather(
+            *(_score_one(mtype, tid) for mtype, tid in unique_pairs)
+        )
+
+        scores_map: Dict[str, Any] = {}
+        for mtype, tid, item_payload, item_snapshot in scored_results:
+            if item_snapshot and item_snapshot.get("breakdown"):
+                cache_key = f"{current_user_id}:{mtype}:{tid}"
+                match_breakdown_cache.set(cache_key, item_snapshot)
+            scores_map[f"{mtype}-{tid}"] = item_payload
+
+        return {"scores": scores_map}
+    except Exception as e:
+        logger.exception(e)
+        raise HTTPException(status_code=500, detail="Ocorreu um erro interno ao calcular a compatibilidade.")
 
 
 @router.get("/score/{media_type}/{tmdb_id}")
