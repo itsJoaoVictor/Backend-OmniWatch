@@ -1,4 +1,6 @@
 import asyncio
+import hashlib
+import json
 import logging
 import time
 logger = logging.getLogger(__name__)
@@ -6,7 +8,12 @@ from fastapi import APIRouter, Depends, HTTPException, Path, Query, BackgroundTa
 from sqlalchemy.ext.asyncio import AsyncSession
 from typing import List, Any, Dict, Optional
 from app.core.database import get_db
-from app.core.cache import SimpleTTLCache, recommendations_seen_cache, match_breakdown_cache
+from app.core.cache import (
+    SimpleTTLCache,
+    recommendations_seen_cache,
+    match_breakdown_cache,
+    match_score_cache,
+)
 from app.core.rate_limit import limiter
 from app.auth.dependencies import get_current_user_id
 from app.users.models import User
@@ -647,6 +654,31 @@ async def _compute_loaded_user_item_score(
         return {"match_score": 0, "match_tags": [], "breakdown": None}, None
 
 
+def _build_user_score_fingerprint(user: User, user_list: List[Any]) -> str:
+    """Gera uma assinatura determinística do perfil de gosto do usuário para cache seguro de compatibilidade."""
+    vec = user.feature_vector or {}
+    vec_sig = sorted((str(k), round(float(v), 4)) for k, v in vec.items() if isinstance(v, (int, float)))
+    emb = user.embedding or []
+    emb_sig = [round(float(x), 4) for x in emb[:16]] if isinstance(emb, list) else []
+    clusters_sig = [
+        (str(c.get("id", "")), bool(c.get("is_active", True)), round(float(c.get("weight", 0.0) or 0.0), 3))
+        for c in (user.taste_clusters or [])
+        if isinstance(c, dict)
+    ]
+    list_sig = sorted(
+        (
+            str(getattr(it, "media_id", "")),
+            str(getattr(it, "status", "")),
+            round(float(getattr(it, "rating", 0.0) or 0.0), 2),
+            bool(getattr(it, "is_favorite", False)),
+            int(getattr(it, "rewatch_count", 0) or 0),
+        )
+        for it in (user_list or [])
+    )
+    raw = json.dumps([vec_sig, emb_sig, clusters_sig, list_sig], separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
 async def _compute_item_score_bundle(
     media_type: str,
     tmdb_id: int,
@@ -659,6 +691,19 @@ async def _compute_item_score_bundle(
 
     if not user or not user.feature_vector:
         return {"match_score": 0, "match_tags": [], "breakdown": None}, None
+
+    user_list = []
+    try:
+        from app.tracking.services import get_user_list
+        user_list = await get_user_list(db, user.id)
+    except Exception:
+        pass
+
+    profile_fp = _build_user_score_fingerprint(user, user_list)
+    score_cache_key = f"{current_user_id}:{profile_fp}:{media_type}:{tmdb_id}"
+    cached_bundle, is_stale = match_score_cache.get_with_status(score_cache_key)
+    if cached_bundle is not None and not is_stale:
+        return cached_bundle
 
     from app.media.models import Media as MediaModel
     local_media = await db.execute(
@@ -673,13 +718,6 @@ async def _compute_item_score_bundle(
         else []
     )
 
-    user_list = []
-    try:
-        from app.tracking.services import get_user_list
-        user_list = await get_user_list(db, user.id)
-    except Exception:
-        pass
-
     lgbm_ranker = None
     try:
         from app.recommendation.ranker import LightGBMRanker
@@ -687,7 +725,7 @@ async def _compute_item_score_bundle(
     except Exception:
         pass
 
-    return await _compute_loaded_user_item_score(
+    bundle = await _compute_loaded_user_item_score(
         media_type=media_type,
         tmdb_id=tmdb_id,
         user=user,
@@ -696,6 +734,9 @@ async def _compute_item_score_bundle(
         cand_emb=cand_emb,
         lgbm_ranker=lgbm_ranker,
     )
+    if bundle[0].get("match_score", 0) > 0:
+        match_score_cache.set(score_cache_key, bundle)
+    return bundle
 
 
 @router.post("/score/batch")
@@ -708,7 +749,7 @@ async def get_batch_item_scores(
 ):
     """
     Calcula em lote o nível de compatibilidade e o Raio-X para múltiplos títulos (ex: aba Indicações de amigos),
-    reutilizando uma única consulta de perfil/lista do usuário e concorrência controlada no TMDB.
+    reutilizando cache por assinatura de perfil, consulta única e concorrência controlada no TMDB.
     """
     try:
         if not payload.items:
@@ -740,12 +781,6 @@ async def get_batch_item_scores(
         if not user or not user.feature_vector:
             return {"scores": {}}
 
-        active_personas = (
-            [p for p in user.taste_clusters if p.get("is_active", True)]
-            if (user.taste_clusters and len(user.taste_clusters) > 1)
-            else []
-        )
-
         user_list = []
         try:
             from app.tracking.services import get_user_list
@@ -753,9 +788,33 @@ async def get_batch_item_scores(
         except Exception:
             pass
 
+        profile_fp = _build_user_score_fingerprint(user, user_list)
+        scores_map: Dict[str, Any] = {}
+        uncached_pairs: List[tuple[str, int]] = []
+
+        for mtype, tid in unique_pairs:
+            score_cache_key = f"{current_user_id}:{profile_fp}:{mtype}:{tid}"
+            cached_bundle, is_stale = match_score_cache.get_with_status(score_cache_key)
+            if cached_bundle is not None and not is_stale:
+                item_payload, item_snapshot = cached_bundle
+                if item_snapshot and item_snapshot.get("breakdown"):
+                    match_breakdown_cache.set(f"{current_user_id}:{mtype}:{tid}", item_snapshot)
+                scores_map[f"{mtype}-{tid}"] = item_payload
+            else:
+                uncached_pairs.append((mtype, tid))
+
+        if not uncached_pairs:
+            return {"scores": scores_map, "profile_fingerprint": profile_fp}
+
+        active_personas = (
+            [p for p in user.taste_clusters if p.get("is_active", True)]
+            if (user.taste_clusters and len(user.taste_clusters) > 1)
+            else []
+        )
+
         media_filters = [
             and_(MediaModel.tmdb_id == tid, MediaModel.media_type == mtype)
-            for mtype, tid in unique_pairs
+            for mtype, tid in uncached_pairs
         ]
         media_res = await db.execute(
             select(MediaModel)
@@ -790,17 +849,19 @@ async def get_batch_item_scores(
                 return mtype, tid, item_payload, item_snapshot
 
         scored_results = await asyncio.gather(
-            *(_score_one(mtype, tid) for mtype, tid in unique_pairs)
+            *(_score_one(mtype, tid) for mtype, tid in uncached_pairs)
         )
 
-        scores_map: Dict[str, Any] = {}
         for mtype, tid, item_payload, item_snapshot in scored_results:
+            if item_payload.get("match_score", 0) > 0:
+                score_cache_key = f"{current_user_id}:{profile_fp}:{mtype}:{tid}"
+                match_score_cache.set(score_cache_key, (item_payload, item_snapshot))
             if item_snapshot and item_snapshot.get("breakdown"):
                 cache_key = f"{current_user_id}:{mtype}:{tid}"
                 match_breakdown_cache.set(cache_key, item_snapshot)
             scores_map[f"{mtype}-{tid}"] = item_payload
 
-        return {"scores": scores_map}
+        return {"scores": scores_map, "profile_fingerprint": profile_fp}
     except Exception as e:
         logger.exception(e)
         raise HTTPException(status_code=500, detail="Ocorreu um erro interno ao calcular a compatibilidade.")
