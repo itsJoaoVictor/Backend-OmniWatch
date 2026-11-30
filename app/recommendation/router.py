@@ -29,6 +29,7 @@ from app.recommendation.service import (
     schedule_recommendation_computation,
     refresh_explore_media_batch,
     ensure_explore_minimum_items,
+    ensure_auxiliary_sections_minimum,
     dismiss_recommendation,
     undismiss_recommendation_detailed,
     get_user_dismissed_records,
@@ -434,8 +435,9 @@ async def get_explore_feed(
         up_movies = [it for it in (upcoming.get("movies") or []) if it.get("id") not in seen_ids and it.get("tmdb_id") not in seen_ids and str(it.get("release_date") or "").strip() >= today_str]
         up_tv = [it for it in (upcoming.get("tv") or upcoming.get("series") or []) if it.get("id") not in seen_ids and it.get("tmdb_id") not in seen_ids and str(it.get("first_air_date") or it.get("release_date") or "").strip() >= today_str]
 
-        # Reposição síncrona rápida (< 25ms) se Filmes ou Séries caíram abaixo do alvo após filtragem de vistos
+        # Reposição síncrona rápida (< 25ms) se qualquer seção caiu abaixo do mínimo após filtragem de vistos
         explore_below_min = False
+        aux_below_min = False
         if record is not None and bool(seen_ids):
             explore, explore_below_min = await ensure_explore_minimum_items(
                 db=db,
@@ -445,6 +447,17 @@ async def get_explore_feed(
                 seen_ids=seen_ids,
                 target_per_type=EXPLORE_TARGET_PER_TYPE,
                 min_per_type=EXPLORE_MIN_PER_TYPE,
+            )
+            recent_vibe, personas, up_movies, up_tv, aux_below_min = await ensure_auxiliary_sections_minimum(
+                db=db,
+                user_id=current_user_id,
+                record=record,
+                explore_items=explore,
+                recent_vibe_items=recent_vibe,
+                personas_items=personas,
+                upcoming_movies=up_movies,
+                upcoming_tv=up_tv,
+                seen_ids=seen_ids,
             )
 
         clean_explore = sanitize_recommendation_list(explore)
@@ -462,7 +475,7 @@ async def get_explore_feed(
             from app.recommendation.profile_manager import user_has_recent_vibe_activity
             post_vibe_missing = await user_has_recent_vibe_activity(db, current_user_id, max_age_days=30.0)
 
-        if bool(seen_ids) and (not clean_explore or explore_below_min or post_vibe_missing or not (clean_up_movies or clean_up_tv)):
+        if bool(seen_ids) and (not clean_explore or explore_below_min or aux_below_min or post_vibe_missing or not (clean_up_movies or clean_up_tv)):
             uid_str = str(current_user_id)
             now_mono = time.monotonic()
             if now_mono - _incomplete_heal_timestamps.get(uid_str, 0.0) > 180.0:

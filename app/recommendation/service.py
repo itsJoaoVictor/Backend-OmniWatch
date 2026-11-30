@@ -275,9 +275,10 @@ async def eject_media_from_user_recommendations(
                 modified = True
 
         # 2. Remove de upcoming_items
+        ejected_upcoming_types: Set[str] = set()
         if record.upcoming_items:
             up_movies = record.upcoming_items.get("movies", [])
-            up_tv = record.upcoming_items.get("tv", [])
+            up_tv = record.upcoming_items.get("tv") or record.upcoming_items.get("series") or []
             new_movies = [
                 it for it in up_movies
                 if not (it.get("id") == tmdb_id or it.get("tmdb_id") == tmdb_id)
@@ -288,20 +289,26 @@ async def eject_media_from_user_recommendations(
                 if not (it.get("id") == tmdb_id or it.get("tmdb_id") == tmdb_id)
                 or (media_type is not None and media_type != "tv")
             ]
-            if len(new_movies) != len(up_movies) or len(new_tv) != len(up_tv):
+            if len(new_movies) != len(up_movies):
+                ejected_upcoming_types.add("movie")
+            if len(new_tv) != len(up_tv):
+                ejected_upcoming_types.add("tv")
+            if ejected_upcoming_types:
                 record.upcoming_items = {"movies": new_movies, "tv": new_tv}
                 flag_modified(record, "upcoming_items")
                 modified = True
 
         # 3. Remove de personas_items
+        ejected_persona_indices: List[int] = []
         if record.personas_items:
             new_personas = []
             personas_changed = False
-            for persona in record.personas_items:
+            for idx_p, persona in enumerate(record.personas_items):
                 recs = persona.get("recommendations", [])
                 filtered_recs = [it for it in recs if not _matches(it)]
                 if len(filtered_recs) != len(recs):
                     personas_changed = True
+                    ejected_persona_indices.append(idx_p)
                 p_copy = dict(persona)
                 p_copy["recommendations"] = filtered_recs
                 new_personas.append(p_copy)
@@ -311,6 +318,7 @@ async def eject_media_from_user_recommendations(
                 modified = True
 
         # 4. Remove de recent_vibe_items
+        ejected_from_vibe = False
         if getattr(record, "recent_vibe_items", None):
             orig_len = len(record.recent_vibe_items)
             filtered_vibe = [it for it in record.recent_vibe_items if not _matches(it)]
@@ -318,6 +326,7 @@ async def eject_media_from_user_recommendations(
                 record.recent_vibe_items = filtered_vibe
                 flag_modified(record, "recent_vibe_items")
                 modified = True
+                ejected_from_vibe = True
 
         # 5. Remove de impressions se presente
         if getattr(record, "impressions", None):
@@ -330,18 +339,19 @@ async def eject_media_from_user_recommendations(
                 flag_modified(record, "impressions")
                 modified = True
 
-        # 6. Reposição automática rápida para evitar que Filmes/Séries Recomendados caiam abaixo do mínimo
+        # 6. Reposição automática rápida para evitar que qualquer seção do Explorar caia abaixo do mínimo
+        extra_excluded: Set[Tuple[str, int]] = set()
+        if media_type in ("movie", "tv"):
+            extra_excluded.add((media_type, int(tmdb_id)))
+        else:
+            extra_excluded.add(("movie", int(tmdb_id)))
+            extra_excluded.add(("tv", int(tmdb_id)))
+
         types_to_check = ejected_explore_types or ({media_type} if media_type in ("movie", "tv") else {"movie", "tv"})
         needs_full_recompute = False
         if record.explore_items is not None:
             current_explore = list(record.explore_items)
             replenished_any = False
-            extra_excluded: Set[Tuple[str, int]] = set()
-            if media_type in ("movie", "tv"):
-                extra_excluded.add((media_type, int(tmdb_id)))
-            else:
-                extra_excluded.add(("movie", int(tmdb_id)))
-                extra_excluded.add(("tv", int(tmdb_id)))
 
             for mtype in types_to_check:
                 type_items = [it for it in current_explore if it.get("media_type") == mtype]
@@ -363,6 +373,99 @@ async def eject_media_from_user_recommendations(
             if replenished_any:
                 record.explore_items = current_explore
                 flag_modified(record, "explore_items")
+                modified = True
+
+        # 6.1 Reposição de "Na Sua Vibe Recente" quando sofreu ejeção
+        if ejected_from_vibe and getattr(record, "recent_vibe_items", None) is not None:
+            current_vibe = list(record.recent_vibe_items or [])
+            if len(current_vibe) < EXPLORE_TARGET_PER_TYPE:
+                explore_keys = {
+                    (it.get("media_type", "movie"), int(it.get("id") or it.get("tmdb_id")))
+                    for it in (record.explore_items or [])
+                    if isinstance(it, dict) and (it.get("id") or it.get("tmdb_id"))
+                }
+                vibe_replacements = await replenish_recent_vibe_items(
+                    db=db,
+                    user_id=user_id,
+                    current_items=current_vibe,
+                    target_count=EXPLORE_TARGET_PER_TYPE,
+                    extra_excluded_keys=extra_excluded | explore_keys,
+                )
+                if vibe_replacements:
+                    current_vibe.extend(vibe_replacements)
+                    record.recent_vibe_items = current_vibe
+                    flag_modified(record, "recent_vibe_items")
+                    modified = True
+                if len(current_vibe) < RECENT_VIBE_MIN_ITEMS:
+                    needs_full_recompute = True
+
+        # 6.2 Reposição de "Facetas de Gosto" (Personas) que sofreram ejeção
+        if ejected_persona_indices and record.personas_items:
+            updated_personas = list(record.personas_items)
+            personas_replenished = False
+            base_excl = set(extra_excluded)
+            for it in (record.explore_items or []):
+                if isinstance(it, dict) and (it.get("id") or it.get("tmdb_id")):
+                    base_excl.add((it.get("media_type", "movie"), int(it.get("id") or it.get("tmdb_id"))))
+            for it in (getattr(record, "recent_vibe_items", None) or []):
+                if isinstance(it, dict) and (it.get("id") or it.get("tmdb_id")):
+                    base_excl.add((it.get("media_type", "movie"), int(it.get("id") or it.get("tmdb_id"))))
+            for p_item in updated_personas:
+                for it in (p_item.get("recommendations") or []):
+                    if isinstance(it, dict) and (it.get("id") or it.get("tmdb_id")):
+                        base_excl.add((it.get("media_type", "movie"), int(it.get("id") or it.get("tmdb_id"))))
+
+            for p_idx in ejected_persona_indices:
+                persona_obj = dict(updated_personas[p_idx])
+                p_recs = list(persona_obj.get("recommendations") or [])
+                if len(p_recs) < EXPLORE_TARGET_PER_TYPE:
+                    p_repl = await replenish_persona_items(
+                        db=db,
+                        user_id=user_id,
+                        persona=persona_obj,
+                        current_items=p_recs,
+                        target_count=EXPLORE_TARGET_PER_TYPE,
+                        extra_excluded_keys=base_excl,
+                    )
+                    if p_repl:
+                        p_recs.extend(p_repl)
+                        persona_obj["recommendations"] = p_recs
+                        updated_personas[p_idx] = persona_obj
+                        personas_replenished = True
+                        for r_it in p_repl:
+                            if r_it.get("id"):
+                                base_excl.add((r_it.get("media_type", "movie"), int(r_it["id"])))
+                    if len(p_recs) < PERSONA_MIN_ITEMS:
+                        needs_full_recompute = True
+            if personas_replenished:
+                record.personas_items = updated_personas
+                flag_modified(record, "personas_items")
+                modified = True
+
+        # 6.3 Reposição de "Próximos Lançamentos" (Upcoming) que sofreram ejeção
+        if ejected_upcoming_types and isinstance(record.upcoming_items, dict):
+            up_movies_cur = list(record.upcoming_items.get("movies") or [])
+            up_tv_cur = list(record.upcoming_items.get("tv") or record.upcoming_items.get("series") or [])
+            up_replenished = False
+            for umtype in ejected_upcoming_types:
+                cur_list = up_movies_cur if umtype == "movie" else up_tv_cur
+                if len(cur_list) < EXPLORE_TARGET_PER_TYPE:
+                    u_repl = await replenish_upcoming_media_items(
+                        db=db,
+                        user_id=user_id,
+                        media_type=umtype,
+                        current_items=cur_list,
+                        target_count=EXPLORE_TARGET_PER_TYPE,
+                        extra_excluded_keys=extra_excluded,
+                    )
+                    if u_repl:
+                        cur_list.extend(u_repl)
+                        up_replenished = True
+                    if len(cur_list) < UPCOMING_MIN_PER_TYPE:
+                        needs_full_recompute = True
+            if up_replenished:
+                record.upcoming_items = {"movies": up_movies_cur, "tv": up_tv_cur}
+                flag_modified(record, "upcoming_items")
                 modified = True
 
         if modified:
@@ -2137,6 +2240,557 @@ async def ensure_explore_minimum_items(
             logger.warning(f"[RECS-SERVICE] Falha ao persistir reposição de explore para {user_id}: {e}")
 
     return items, still_below_min
+
+
+async def _load_replenishment_context(
+    db: AsyncSession,
+    user_id: str,
+) -> Optional[Dict[str, Any]]:
+    """
+    Carrega em lote único o usuário, itens da lista, ocultos e contexto de penalidade
+    para alimentar a reposição local (< 20ms) das seções auxiliares do Explorar.
+    """
+    try:
+        from app.users.models import User
+        from app.tracking.services import get_user_list
+
+        u_uuid = _parse_uuid(user_id)
+        user_res = await db.execute(select(User).where(User.id == u_uuid))
+        user = user_res.scalars().first()
+        if not user or not user.feature_vector:
+            return None
+
+        user_list = await get_user_list(db, user_id)
+        seen_media_keys: Set[Tuple[str, int]] = {
+            (it.media.media_type, it.media.tmdb_id)
+            for it in user_list
+            if getattr(it, "media", None)
+        }
+        seen_series_titles: Set[str] = {
+            _extract_base_franchise_title(getattr(it.media, "title", None))
+            for it in user_list
+            if getattr(it, "media", None)
+            and getattr(it.media, "media_type", "") == "tv"
+            and getattr(it.media, "title", None)
+        }
+        seen_series_titles.discard("")
+
+        dismissed_keys = await get_hidden_media_keys(db, user_id)
+        dismissed_records = await get_user_dismissed_records(db, user_id)
+        dismissed_snapshots = await build_enriched_dismissed_snapshots(db, dismissed_records, user_id=user_id)
+
+        user_item_snapshots = []
+        for it in user_list:
+            m = getattr(it, "media", None)
+            if not m:
+                continue
+            ep_list = getattr(it, "__dict__", {}).get("episodes") or []
+            ep_rewatches = sum((getattr(ep, "rewatch_count", 0) or 0) for ep in ep_list)
+            user_item_snapshots.append({
+                "title": getattr(m, "title", None),
+                "media_type": getattr(m, "media_type", "movie"),
+                "embedding": getattr(m, "embedding", None),
+                "content_format": getattr(m, "content_format", None),
+                "content_tier": getattr(m, "content_tier", None),
+                "media_obj": m,
+                "rating": getattr(it, "rating", None),
+                "status": getattr(it, "status", None),
+                "is_favorite": getattr(it, "is_favorite", False),
+                "rewatch_count": getattr(it, "rewatch_count", 0) or 0,
+                "ep_rewatches": ep_rewatches,
+            })
+
+        penalty_ctx = (
+            DismissPenaltyContext(dismissed_snapshots, user_items=user_item_snapshots)
+            if dismissed_snapshots
+            else None
+        )
+
+        return {
+            "user": user,
+            "user_list": user_list,
+            "seen_media_keys": seen_media_keys,
+            "seen_series_titles": seen_series_titles,
+            "dismissed_keys": dismissed_keys,
+            "user_item_snapshots": user_item_snapshots,
+            "penalty_ctx": penalty_ctx,
+        }
+    except Exception as e:
+        logger.warning(f"[RECS-SERVICE] Falha ao carregar contexto de reposição para {user_id}: {e}")
+        return None
+
+
+async def replenish_recent_vibe_items(
+    db: AsyncSession,
+    user_id: str,
+    current_items: List[Dict[str, Any]],
+    target_count: int = EXPLORE_TARGET_PER_TYPE,
+    extra_excluded_keys: Optional[Set[Tuple[str, int]]] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Repõe rapidamente a seção 'Na Sua Vibe Recente' usando o perfil Rocchio de curto prazo
+    contra o índice semântico em memória (< 15ms, sem chamadas externas ao TMDB).
+    """
+    needed = target_count - len(current_items)
+    if needed <= 0:
+        return []
+
+    try:
+        from app.recommendation.profile_manager import compute_recent_vibe_profile
+        from app.recommendation.vector_search import search_semantic_candidates
+        from app.recommendation.orchestrator import build_candidate_vector, apply_mmr_reranking
+        from app.recommendation.matcher import compute_omnimatch_score
+
+        ctx = await _load_replenishment_context(db, user_id)
+        if not ctx:
+            return []
+
+        vibe_vector, vibe_embedding, seed_keys = compute_recent_vibe_profile(
+            ctx["user_list"], half_life_days=14.0, max_age_days=30.0
+        )
+        if not vibe_vector or not seed_keys:
+            return []
+
+        existing_keys: Set[Tuple[str, int]] = set()
+        for it in current_items:
+            raw_id = it.get("id") or it.get("tmdb_id")
+            if raw_id:
+                try:
+                    existing_keys.add((it.get("media_type", "movie"), int(raw_id)))
+                except (TypeError, ValueError):
+                    pass
+
+        all_excluded = (
+            ctx["seen_media_keys"]
+            | ctx["dismissed_keys"]
+            | existing_keys
+            | (extra_excluded_keys or set())
+        )
+
+        query_emb = vibe_embedding or ctx["user"].embedding
+        sem_cands = await search_semantic_candidates(
+            db=db,
+            query_embedding=query_emb,
+            excluded_keys=all_excluded,
+            limit=max(30, needed * 4),
+        )
+        if not sem_cands:
+            return []
+
+        scored: List[Dict[str, Any]] = []
+        for c in sem_cands:
+            cid = c.get("id")
+            mtype = c.get("media_type", "movie")
+            if not cid or (mtype, int(cid)) in all_excluded:
+                continue
+            if is_tv_recap_compilation(c, ctx["seen_series_titles"]):
+                continue
+
+            c_vec = build_candidate_vector(c)
+            c["_candidate_vector"] = c_vec
+            cand_emb = c.get("embedding")
+            omni = compute_omnimatch_score(
+                user_vector=vibe_vector,
+                candidate_vector=c_vec,
+                user_embedding=query_emb,
+                candidate_embedding=cand_emb,
+                vote_average=float(c.get("vote_average") or 0.0),
+                vote_count=int(c.get("vote_count") or 0),
+                user_item_count=len(ctx["user_list"]),
+                candidate=c,
+                user_items=ctx["user_item_snapshots"],
+            )
+            score = omni["match_score"]
+            if ctx["penalty_ctx"] is not None:
+                pen = ctx["penalty_ctx"].score_penalty(cand_emb, candidate=c)
+                if pen > 0:
+                    score = max(0.0, round(score - pen, 1))
+
+            tags = list(omni["match_tags"] or [])
+            if "✨ Na Sua Vibe" not in tags:
+                tags.insert(0, "✨ Na Sua Vibe")
+
+            c["match_score"] = score
+            c["match_tags"] = tags[:3]
+            c["is_preliminary"] = omni.get("is_preliminary", False)
+            scored.append(c)
+
+        if not scored:
+            return []
+
+        selected = apply_mmr_reranking(scored, lambda_param=0.65, top_k=needed)
+        sanitize_recommendation_list(selected)
+        return selected[:needed]
+    except Exception as e:
+        logger.warning(f"[RECS-SERVICE] Falha não-bloqueante ao repor recent_vibe para {user_id}: {e}")
+        return []
+
+
+async def replenish_persona_items(
+    db: AsyncSession,
+    user_id: str,
+    persona: Dict[str, Any],
+    current_items: List[Dict[str, Any]],
+    target_count: int = EXPLORE_TARGET_PER_TYPE,
+    extra_excluded_keys: Optional[Set[Tuple[str, int]]] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Repõe rapidamente as sugestões de uma Faceta de Gosto (Persona) a partir do catálogo local,
+    respeitando a coerência temática dos gêneros da faceta.
+    """
+    needed = target_count - len(current_items)
+    if needed <= 0:
+        return []
+
+    try:
+        from app.recommendation.vector_search import search_semantic_candidates
+        from app.recommendation.orchestrator import build_candidate_vector, apply_mmr_reranking
+        from app.recommendation.matcher import compute_omnimatch_score
+        from app.recommendation.vector_builder import normalize_genre_to_canonical
+
+        ctx = await _load_replenishment_context(db, user_id)
+        if not ctx:
+            return []
+
+        user = ctx["user"]
+        clusters = user.taste_clusters or []
+        persona_id = persona.get("id")
+        cluster_match = next((c for c in clusters if str(c.get("id")) == str(persona_id)), None)
+
+        p_vector = (cluster_match.get("feature_vector") if cluster_match else None) or user.feature_vector
+        p_emb = (cluster_match.get("centroid_embedding") if cluster_match else None) or user.embedding
+
+        target_genres: Set[str] = set()
+        for g in (persona.get("top_genres") or []):
+            target_genres.update(normalize_genre_to_canonical(g))
+
+        existing_keys: Set[Tuple[str, int]] = set()
+        for it in current_items:
+            raw_id = it.get("id") or it.get("tmdb_id")
+            if raw_id:
+                try:
+                    existing_keys.add((it.get("media_type", "movie"), int(raw_id)))
+                except (TypeError, ValueError):
+                    pass
+
+        all_excluded = (
+            ctx["seen_media_keys"]
+            | ctx["dismissed_keys"]
+            | existing_keys
+            | (extra_excluded_keys or set())
+        )
+
+        sem_cands = await search_semantic_candidates(
+            db=db,
+            query_embedding=p_emb,
+            excluded_keys=all_excluded,
+            limit=max(40, needed * 5),
+        )
+        if not sem_cands:
+            return []
+
+        scored: List[Dict[str, Any]] = []
+        for c in sem_cands:
+            cid = c.get("id")
+            mtype = c.get("media_type", "movie")
+            if not cid or (mtype, int(cid)) in all_excluded:
+                continue
+            if is_tv_recap_compilation(c, ctx["seen_series_titles"]):
+                continue
+
+            if target_genres:
+                cand_genres: Set[str] = set()
+                for g in list(c.get("genre_ids") or []) + list(c.get("genres") or []):
+                    cand_genres.update(normalize_genre_to_canonical(g))
+                if not (cand_genres & target_genres):
+                    continue
+
+            c_vec = build_candidate_vector(c)
+            c["_candidate_vector"] = c_vec
+            cand_emb = c.get("embedding")
+            omni = compute_omnimatch_score(
+                user_vector=p_vector,
+                candidate_vector=c_vec,
+                user_embedding=p_emb,
+                candidate_embedding=cand_emb,
+                vote_average=float(c.get("vote_average") or 0.0),
+                vote_count=int(c.get("vote_count") or 0),
+                user_item_count=len(ctx["user_list"]),
+                candidate=c,
+                user_items=ctx["user_item_snapshots"],
+            )
+            score = omni["match_score"]
+            if ctx["penalty_ctx"] is not None:
+                pen = ctx["penalty_ctx"].score_penalty(cand_emb, candidate=c)
+                if pen > 0:
+                    score = max(0.0, round(score - pen, 1))
+
+            c["match_score"] = score
+            c["match_tags"] = omni["match_tags"]
+            c["is_preliminary"] = omni.get("is_preliminary", False)
+            scored.append(c)
+
+        if not scored:
+            return []
+
+        selected = apply_mmr_reranking(scored, lambda_param=0.68, top_k=needed)
+        sanitize_recommendation_list(selected)
+        return selected[:needed]
+    except Exception as e:
+        logger.warning(f"[RECS-SERVICE] Falha não-bloqueante ao repor persona {persona.get('id')} para {user_id}: {e}")
+        return []
+
+
+async def replenish_upcoming_media_items(
+    db: AsyncSession,
+    user_id: str,
+    media_type: str,
+    current_items: List[Dict[str, Any]],
+    target_count: int = EXPLORE_TARGET_PER_TYPE,
+    extra_excluded_keys: Optional[Set[Tuple[str, int]]] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Repõe rapidamente lançamentos futuros ('movie' ou 'tv') a partir de obras futuras
+    já presentes no catálogo local, sem chamadas externas síncronas ao TMDB.
+    """
+    needed = target_count - len(current_items)
+    if needed <= 0:
+        return []
+
+    try:
+        from app.recommendation.vector_search import search_semantic_candidates
+        from app.recommendation.orchestrator import build_candidate_vector
+        from app.recommendation.matcher import compute_omnimatch_score
+
+        ctx = await _load_replenishment_context(db, user_id)
+        if not ctx:
+            return []
+
+        today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        existing_keys: Set[Tuple[str, int]] = set()
+        for it in current_items:
+            raw_id = it.get("id") or it.get("tmdb_id")
+            if raw_id:
+                try:
+                    existing_keys.add((media_type, int(raw_id)))
+                except (TypeError, ValueError):
+                    pass
+
+        all_excluded = (
+            ctx["seen_media_keys"]
+            | ctx["dismissed_keys"]
+            | existing_keys
+            | (extra_excluded_keys or set())
+        )
+
+        sem_cands = await search_semantic_candidates(
+            db=db,
+            query_embedding=ctx["user"].embedding,
+            excluded_keys=all_excluded,
+            limit=120,
+            media_type_filter=media_type,
+        )
+        if not sem_cands:
+            return []
+
+        user = ctx["user"]
+        active_personas = user.taste_clusters if (user.taste_clusters and len(user.taste_clusters) > 1) else None
+        scored: List[Dict[str, Any]] = []
+        for c in sem_cands:
+            cid = c.get("id")
+            if not cid or (media_type, int(cid)) in all_excluded:
+                continue
+            rel_date = str(c.get("release_date") or c.get("first_air_date") or "").strip()
+            if not rel_date or rel_date < today_str:
+                continue
+            if is_tv_recap_compilation(c, ctx["seen_series_titles"]):
+                continue
+
+            c_vec = build_candidate_vector(c)
+            cand_emb = c.get("embedding")
+            omni = compute_omnimatch_score(
+                user_vector=user.feature_vector,
+                candidate_vector=c_vec,
+                user_embedding=user.embedding,
+                candidate_embedding=cand_emb,
+                active_personas=active_personas,
+                vote_average=float(c.get("vote_average") or 0.0),
+                vote_count=int(c.get("vote_count") or 0),
+                user_item_count=len(ctx["user_list"]),
+                candidate=c,
+                user_items=ctx["user_item_snapshots"],
+            )
+            score = omni["match_score"]
+            if ctx["penalty_ctx"] is not None:
+                pen = ctx["penalty_ctx"].score_penalty(cand_emb, candidate=c)
+                if pen > 0:
+                    score = max(0.0, round(score - pen, 1))
+
+            c["match_score"] = score
+            c["match_tags"] = omni["match_tags"]
+            c["is_preliminary"] = omni.get("is_preliminary", False)
+            scored.append(c)
+
+        if not scored:
+            return []
+
+        scored.sort(key=lambda x: x.get("match_score", 0), reverse=True)
+        selected = scored[:needed]
+        sanitize_recommendation_list(selected)
+        return selected
+    except Exception as e:
+        logger.warning(f"[RECS-SERVICE] Falha não-bloqueante ao repor upcoming {media_type} para {user_id}: {e}")
+        return []
+
+
+async def ensure_auxiliary_sections_minimum(
+    db: AsyncSession,
+    user_id: str,
+    record: Optional[UserRecommendation],
+    explore_items: List[Dict[str, Any]],
+    recent_vibe_items: List[Dict[str, Any]],
+    personas_items: List[Dict[str, Any]],
+    upcoming_movies: List[Dict[str, Any]],
+    upcoming_tv: List[Dict[str, Any]],
+    seen_ids: Optional[Set[int]] = None,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]], bool]:
+    """
+    Garante que 'Na Sua Vibe Recente', 'Facetas de Gosto' e 'Próximos Lançamentos'
+    sejam repostos automaticamente caso fiquem abaixo do mínimo após filtragem de obras vistas.
+    Retorna (recent_vibe, personas, up_movies, up_tv, ainda_abaixo_do_minimo).
+    """
+    vibe_list = list(recent_vibe_items or [])
+    personas_list = [dict(p) for p in (personas_items or [])]
+    up_m_list = list(upcoming_movies or [])
+    up_t_list = list(upcoming_tv or [])
+
+    if record is None:
+        return vibe_list, personas_list, up_m_list, up_t_list, False
+
+    extra_excluded: Set[Tuple[str, int]] = set()
+    if seen_ids:
+        for tid in seen_ids:
+            try:
+                tid_int = int(tid)
+                extra_excluded.add(("movie", tid_int))
+                extra_excluded.add(("tv", tid_int))
+            except (TypeError, ValueError):
+                pass
+
+    explore_keys = {
+        (it.get("media_type", "movie"), int(it.get("id") or it.get("tmdb_id")))
+        for it in (explore_items or [])
+        if isinstance(it, dict) and (it.get("id") or it.get("tmdb_id"))
+    }
+
+    still_below_min = False
+    dirty_fields: Set[str] = set()
+
+    # 1. Vibe Recente (apenas se já existia na base ou caiu abaixo de RECENT_VIBE_MIN_ITEMS)
+    had_saved_vibe = bool(getattr(record, "recent_vibe_items", None))
+    if had_saved_vibe and len(vibe_list) < RECENT_VIBE_MIN_ITEMS:
+        v_repl = await replenish_recent_vibe_items(
+            db=db,
+            user_id=user_id,
+            current_items=vibe_list,
+            target_count=EXPLORE_TARGET_PER_TYPE,
+            extra_excluded_keys=extra_excluded | explore_keys,
+        )
+        if v_repl:
+            vibe_list.extend(v_repl)
+            record.recent_vibe_items = vibe_list
+            dirty_fields.add("recent_vibe_items")
+        if len(vibe_list) < RECENT_VIBE_MIN_ITEMS:
+            still_below_min = True
+
+    # 2. Personas (apenas facetas que tinham itens e caíram abaixo de PERSONA_MIN_ITEMS)
+    if personas_list:
+        persona_excl = set(extra_excluded) | explore_keys
+        for it in vibe_list:
+            if isinstance(it, dict) and (it.get("id") or it.get("tmdb_id")):
+                persona_excl.add((it.get("media_type", "movie"), int(it.get("id") or it.get("tmdb_id"))))
+        for p_obj in personas_list:
+            for it in (p_obj.get("recommendations") or []):
+                if isinstance(it, dict) and (it.get("id") or it.get("tmdb_id")):
+                    persona_excl.add((it.get("media_type", "movie"), int(it.get("id") or it.get("tmdb_id"))))
+
+        saved_personas = record.personas_items or []
+        for idx_p, p_obj in enumerate(personas_list):
+            p_recs = list(p_obj.get("recommendations") or [])
+            orig_had_recs = idx_p < len(saved_personas) and bool((saved_personas[idx_p] or {}).get("recommendations"))
+            if orig_had_recs and len(p_recs) < PERSONA_MIN_ITEMS:
+                p_repl = await replenish_persona_items(
+                    db=db,
+                    user_id=user_id,
+                    persona=p_obj,
+                    current_items=p_recs,
+                    target_count=EXPLORE_TARGET_PER_TYPE,
+                    extra_excluded_keys=persona_excl,
+                )
+                if p_repl:
+                    p_recs.extend(p_repl)
+                    p_obj["recommendations"] = p_recs
+                    dirty_fields.add("personas_items")
+                    for r_it in p_repl:
+                        if r_it.get("id"):
+                            persona_excl.add((r_it.get("media_type", "movie"), int(r_it["id"])))
+                if len(p_recs) < PERSONA_MIN_ITEMS:
+                    still_below_min = True
+
+        if "personas_items" in dirty_fields:
+            record.personas_items = personas_list
+
+    # 3. Próximos Lançamentos (apenas formatos que tinham itens salvos e caíram abaixo de UPCOMING_MIN_PER_TYPE)
+    saved_up = record.upcoming_items if isinstance(record.upcoming_items, dict) else {}
+    had_up_movies = bool(saved_up.get("movies"))
+    had_up_tv = bool(saved_up.get("tv") or saved_up.get("series"))
+    up_changed = False
+
+    if had_up_movies and len(up_m_list) < UPCOMING_MIN_PER_TYPE:
+        m_repl = await replenish_upcoming_media_items(
+            db=db,
+            user_id=user_id,
+            media_type="movie",
+            current_items=up_m_list,
+            target_count=EXPLORE_TARGET_PER_TYPE,
+            extra_excluded_keys=extra_excluded,
+        )
+        if m_repl:
+            up_m_list.extend(m_repl)
+            up_changed = True
+        if len(up_m_list) < UPCOMING_MIN_PER_TYPE:
+            still_below_min = True
+
+    if had_up_tv and len(up_t_list) < UPCOMING_MIN_PER_TYPE:
+        t_repl = await replenish_upcoming_media_items(
+            db=db,
+            user_id=user_id,
+            media_type="tv",
+            current_items=up_t_list,
+            target_count=EXPLORE_TARGET_PER_TYPE,
+            extra_excluded_keys=extra_excluded,
+        )
+        if t_repl:
+            up_t_list.extend(t_repl)
+            up_changed = True
+        if len(up_t_list) < UPCOMING_MIN_PER_TYPE:
+            still_below_min = True
+
+    if up_changed:
+        record.upcoming_items = {"movies": up_m_list, "tv": up_t_list}
+        dirty_fields.add("upcoming_items")
+
+    if dirty_fields:
+        try:
+            record.updated_at = datetime.now(timezone.utc)
+            for field in dirty_fields:
+                flag_modified(record, field)
+            await db.commit()
+        except Exception as e:
+            logger.warning(f"[RECS-SERVICE] Falha ao persistir reposição auxiliar de {user_id}: {e}")
+
+    return vibe_list, personas_list, up_m_list, up_t_list, still_below_min
+
 
 
 
