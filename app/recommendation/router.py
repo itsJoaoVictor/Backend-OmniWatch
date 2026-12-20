@@ -581,12 +581,30 @@ async def _compute_loaded_user_item_score(
         }
         candidate_vector = build_candidate_vector(candidate_obj)
 
-        omni = compute_omnimatch_score(
+        from app.recommendation.profile_manager import build_leave_one_out_profile_context
+        (
+            eff_user_vector,
+            eff_user_embedding,
+            eff_active_personas,
+            eff_cand_emb,
+            library_context,
+        ) = build_leave_one_out_profile_context(
             user_vector=user.feature_vector,
-            candidate_vector=candidate_vector,
             user_embedding=user.embedding,
-            candidate_embedding=cand_emb,
             active_personas=active_personas,
+            user_list=user_list,
+            media_type=media_type,
+            tmdb_id=tmdb_id,
+            cand_emb=cand_emb,
+            candidate_vector=candidate_vector,
+        )
+
+        omni = compute_omnimatch_score(
+            user_vector=eff_user_vector,
+            candidate_vector=candidate_vector,
+            user_embedding=eff_user_embedding,
+            candidate_embedding=eff_cand_emb,
+            active_personas=eff_active_personas,
             vote_average=float(getattr(tmdb_data, "vote_average", 0.0) or 0.0),
             vote_count=int(getattr(tmdb_data, "vote_count", 0) or 0),
             user_item_count=len(user_list),
@@ -602,10 +620,10 @@ async def _compute_loaded_user_item_score(
                 final_score = lgbm_ranker.predict_score(
                     user=user,
                     candidate=candidate_obj,
-                    cand_emb=cand_emb,
+                    cand_emb=eff_cand_emb,
                     base_omnimatch=final_score,
                     user_items=user_list,
-                    active_personas=active_personas,
+                    active_personas=eff_active_personas,
                 )
         except Exception:
             pass
@@ -630,10 +648,18 @@ async def _compute_loaded_user_item_score(
                     breakdown.setdefault("restraints", []).insert(0, cal_item)
                     breakdown["restraints"] = breakdown["restraints"][:4]
 
+        if breakdown is not None and library_context is not None:
+            breakdown["is_in_library"] = True
+            breakdown["user_status"] = library_context["status"]
+            breakdown["user_rating"] = library_context["rating"]
+            breakdown["is_leave_one_out"] = library_context["is_leave_one_out"]
+
         payload = {
             "match_score": final_score,
             "match_tags": omni["match_tags"],
             "is_preliminary": omni.get("is_preliminary", False),
+            "is_leave_one_out": bool(library_context and library_context["is_leave_one_out"]),
+            "user_status": library_context["status"] if library_context else None,
             "backdrop_path": getattr(tmdb_data, "backdrop_path", None),
             "breakdown": breakdown,
         }
@@ -675,7 +701,7 @@ def _build_user_score_fingerprint(user: User, user_list: List[Any]) -> str:
         )
         for it in (user_list or [])
     )
-    raw = json.dumps([vec_sig, emb_sig, clusters_sig, list_sig], separators=(",", ":"))
+    raw = json.dumps(["v2", vec_sig, emb_sig, clusters_sig, list_sig], separators=(",", ":"))
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 

@@ -500,7 +500,12 @@ def compute_omnimatch_score(
                     "delta": delta,
                 })
 
-        rewatch_pts, rewatch_tag = calculate_rewatch_boost(candidate_vector, candidate_embedding, user_items or [])
+        rewatch_pts, rewatch_tag = calculate_rewatch_boost(
+            candidate_vector,
+            candidate_embedding,
+            user_items or [],
+            candidate=candidate,
+        )
         if rewatch_pts > 0:
             phi_before = phi
             phi = min(100.0, phi + rewatch_pts)
@@ -978,6 +983,38 @@ def _extract_user_item_fields(item: Any) -> Optional[Dict[str, Any]]:
         return None
 
 
+def _is_same_candidate_item(
+    fields: Dict[str, Any],
+    candidate: Optional[Dict[str, Any]],
+) -> bool:
+    """Verifica se um item da lista do usuário é a própria obra candidata (evita autorreferência)."""
+    if not candidate or not fields:
+        return False
+
+    cand_tmdb_id = candidate.get("id") or candidate.get("tmdb_id")
+    cand_type = (candidate.get("media_type") or "").strip().lower()
+    m_tmdb_id = fields.get("tmdb_id")
+    m_type = (fields.get("media_type") or "").strip().lower()
+
+    if cand_tmdb_id is not None and m_tmdb_id is not None:
+        try:
+            same_id = int(cand_tmdb_id) == int(m_tmdb_id)
+            if cand_type and m_type:
+                return same_id and (cand_type == m_type)
+            return same_id
+        except (TypeError, ValueError):
+            pass
+
+    cand_title = (candidate.get("title") or candidate.get("name") or "").strip().lower()
+    item_title = (fields.get("title") or "").strip().lower()
+    if cand_title and item_title and cand_title == item_title:
+        if cand_type and m_type and cand_type != m_type:
+            return False
+        return True
+
+    return False
+
+
 def _get_candidate_canonical_genres(
     candidate: Dict[str, Any],
     candidate_vector: Optional[Dict[str, float]] = None,
@@ -1068,7 +1105,7 @@ def find_top_anchor_matches(
         m_type = fields["media_type"]
         if m_tmdb_id is None or m_type not in ("movie", "tv"):
             continue
-        if cand_tmdb_id is not None and int(m_tmdb_id) == int(cand_tmdb_id) and m_type == cand_type:
+        if _is_same_candidate_item(fields, candidate):
             continue
 
         item_key = (int(m_tmdb_id), m_type)
@@ -1390,12 +1427,13 @@ def _build_match_verdict(
 def calculate_rewatch_boost(
     candidate_vector: Dict[str, float],
     cand_emb: Optional[List[float]],
-    user_items: Optional[List[Any]]
+    user_items: Optional[List[Any]],
+    candidate: Optional[Dict[str, Any]] = None,
 ) -> Tuple[float, Optional[str]]:
     """
     Calcula um bônus direto no Match Score (0.0 a 6.0 pontos) quando o candidato
     possui forte afinidade semântica ou de features (gêneros/elenco/direção/temas)
-    com uma obra que o usuário reassistiu (ou reassistiu episódios).
+    com uma obra que o usuário reassistiu (ou reassistiu episódios), sem autorreferência.
     Retorna (score_boost, rewatch_tag).
     """
     if not user_items:
@@ -1408,28 +1446,15 @@ def calculate_rewatch_boost(
     best_tag = None
 
     for item in user_items:
-        if isinstance(item, dict):
-            m_title = item.get("title")
-            m_emb = item.get("embedding")
-            media_obj = item.get("media_obj")
-            rewatch_cnt = item.get("rewatch_count", 0) or 0
-            ep_rewatches = item.get("ep_rewatches", 0) or 0
-        else:
-            try:
-                media = getattr(item, "media", None)
-                if not media:
-                    continue
-                m_title = getattr(media, "title", None)
-                m_emb = getattr(media, "embedding", None)
-                media_obj = media
-                rewatch_cnt = getattr(item, "rewatch_count", 0) or 0
-                episodes_list = getattr(item, "__dict__", {}).get("episodes") or []
-                ep_rewatches = sum((getattr(ep, "rewatch_count", 0) or 0) for ep in episodes_list)
-            except Exception:
-                continue
-
-        if not m_title:
+        fields = _extract_user_item_fields(item)
+        if not fields or _is_same_candidate_item(fields, candidate):
             continue
+
+        m_title = fields["title"]
+        m_emb = fields["embedding"]
+        media_obj = fields["media_obj"]
+        rewatch_cnt = int(fields["rewatch_count"] or 0)
+        ep_rewatches = int(fields["ep_rewatches"] or 0)
 
         if rewatch_cnt <= 0 and ep_rewatches <= 0:
             continue
@@ -1441,9 +1466,11 @@ def calculate_rewatch_boost(
 
         # 2. Afinidade de Features Esparsas (gênero, elenco, direção, keywords)
         feat_sim = 0.0
-        if candidate_vector and media_obj:
+        if candidate_vector:
             try:
-                item_vec = build_sparse_vector(media_obj)
+                item_vec = fields["feature_vector"]
+                if item_vec is None and media_obj is not None:
+                    item_vec = build_sparse_vector(media_obj)
                 if item_vec:
                     feat_sim = cosine_similarity(item_vec, candidate_vector)
             except Exception:
@@ -1509,7 +1536,7 @@ def build_rich_explanation_tags(
 
         for item in user_items:
             fields = _extract_user_item_fields(item)
-            if not fields:
+            if not fields or _is_same_candidate_item(fields, candidate):
                 continue
 
             m_title = fields["title"]

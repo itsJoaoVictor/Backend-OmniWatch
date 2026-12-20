@@ -465,3 +465,278 @@ def compute_recent_vibe_profile(
     return scaled_vector, vibe_embedding, seed_keys
 
 
+def _compute_list_item_scale(item: Any) -> float:
+    """
+    Reproduz o peso exato (item_scale) de um UserListItem na construção de `rebuild_user_profile`,
+    sem disparar lazy-load assíncrono em relacionamentos não carregados.
+    """
+    media = getattr(item, "media", None)
+    action_date = (
+        getattr(item, "last_watched_at", None)
+        or getattr(item, "updated_at", None)
+        or getattr(item, "created_at", None)
+    )
+    time_decay = calculate_time_decay(action_date)
+    rewatch_count = int(getattr(item, "rewatch_count", 0) or 0)
+    rating_scale = calculate_rating_scale(
+        getattr(item, "rating", None),
+        getattr(item, "status", None),
+        rewatch_count=rewatch_count,
+    )
+    fav_mod = 2.0 if getattr(item, "is_favorite", False) else 1.0
+
+    episodes_list = getattr(item, "__dict__", {}).get("episodes") or []
+    ep_rewatches = sum((getattr(ep, "rewatch_count", 0) or 0) for ep in episodes_list)
+    rewatch_mod = calculate_rewatch_modifier(rewatch_count, ep_rewatches)
+
+    episode_mod = 1.0
+    if media is not None and getattr(media, "media_type", None) == "tv":
+        if getattr(item, "status", None) == "completed":
+            episode_mod = 1.2
+        else:
+            ep_count = getattr(item, "episodes_watched_count", 0) or len(episodes_list)
+            episode_mod = 1.0 + min(0.2, 0.2 * (ep_count / 10.0))
+
+    return float(time_decay * rating_scale * fav_mod * rewatch_mod * episode_mod)
+
+
+def build_leave_one_out_profile_context(
+    user_vector: Optional[Dict[str, float]],
+    user_embedding: Optional[List[float]],
+    active_personas: Optional[List[Dict[str, Any]]],
+    user_list: Optional[List[Any]],
+    media_type: str,
+    tmdb_id: int,
+    cand_emb: Optional[List[float]] = None,
+    candidate_vector: Optional[Dict[str, float]] = None,
+) -> Tuple[
+    Dict[str, float],
+    Optional[List[float]],
+    List[Dict[str, Any]],
+    Optional[List[float]],
+    Optional[Dict[str, Any]],
+]:
+    """
+    Se (media_type, tmdb_id) já faz parte da biblioteca do usuário, remove analiticamente
+    em O(D) a contribuição da própria obra do vetor esparso, do centroide denso e da persona
+    correspondente (protocolo Leave-One-Out), evitando autoinflação de compatibilidade.
+    """
+    base_vec = dict(user_vector or {})
+    base_personas = list(active_personas or [])
+
+    if not user_list:
+        return base_vec, user_embedding, base_personas, cand_emb, None
+
+    target_tid = int(tmdb_id)
+    matched_item = None
+    for it in user_list:
+        m = getattr(it, "media", None)
+        if (
+            m is not None
+            and getattr(m, "tmdb_id", None) == target_tid
+            and getattr(m, "media_type", None) == media_type
+        ):
+            matched_item = it
+            break
+
+    if matched_item is None:
+        return base_vec, user_embedding, base_personas, cand_emb, None
+
+    self_media = getattr(matched_item, "media", None)
+    resolved_cand_emb = cand_emb or getattr(self_media, "embedding", None)
+    raw_rating = getattr(matched_item, "rating", None)
+    library_context: Dict[str, Any] = {
+        "in_library": True,
+        "status": str(getattr(matched_item, "status", "") or ""),
+        "rating": round(float(raw_rating), 1) if raw_rating is not None and float(raw_rating) > 0 else None,
+        "is_favorite": bool(getattr(matched_item, "is_favorite", False)),
+        "rewatch_count": int(getattr(matched_item, "rewatch_count", 0) or 0),
+        "is_leave_one_out": False,
+    }
+
+    if len(user_list) <= 1:
+        return base_vec, user_embedding, base_personas, resolved_cand_emb, library_context
+
+    try:
+        self_sparse = (
+            build_sparse_vector(self_media) if self_media is not None else {}
+        ) or dict(candidate_vector or {})
+        self_scale = _compute_list_item_scale(matched_item)
+
+        # 1. Remoção analítica exata no vetor esparso (inversão da escala sublinear)
+        eff_vec = dict(base_vec)
+        for k, v in self_sparse.items():
+            old_sv = eff_vec.get(k)
+            if old_sv is None:
+                continue
+            old_raw = math.copysign(math.expm1(abs(float(old_sv))), float(old_sv))
+            delta = float(v) * self_scale
+            if old_raw >= 0.0 and delta > 0.0:
+                new_raw = max(0.0, old_raw - delta)
+            elif old_raw <= 0.0 and delta < 0.0:
+                new_raw = min(0.0, old_raw - delta)
+            else:
+                new_raw = old_raw - delta
+
+            new_sv = sublinear_scale(new_raw)
+            if abs(new_sv) > 0.001:
+                eff_vec[k] = new_sv
+            else:
+                eff_vec.pop(k, None)
+
+        if not eff_vec:
+            eff_vec = base_vec
+
+        # 2. Remoção exata no centroide denso global (Rocchio sobre os demais itens da lista)
+        eff_emb = user_embedding
+        pos_embs: List[np.ndarray] = []
+        pos_weights: List[float] = []
+        neg_embs: List[np.ndarray] = []
+        neg_weights: List[float] = []
+
+        for it in user_list:
+            if it is matched_item:
+                continue
+            m = getattr(it, "media", None)
+            m_emb_raw = getattr(m, "embedding", None) if m is not None else None
+            if not m_emb_raw:
+                continue
+            w_it = _compute_list_item_scale(it)
+            if w_it == 0.0:
+                continue
+            arr = np.asarray(m_emb_raw, dtype=np.float32)
+            norm_arr = float(np.linalg.norm(arr))
+            if norm_arr <= 1e-6:
+                continue
+            unit_arr = arr / norm_arr
+            if w_it > 0:
+                pos_embs.append(unit_arr)
+                pos_weights.append(w_it)
+            else:
+                neg_embs.append(unit_arr)
+                neg_weights.append(abs(w_it))
+
+        if pos_embs:
+            pos_mat = np.stack(pos_embs, axis=0)
+            w_arr = np.asarray(pos_weights, dtype=np.float32)
+            u_dense = np.dot(w_arr, pos_mat) / float(np.sum(w_arr))
+            if neg_embs:
+                neg_mat = np.stack(neg_embs, axis=0)
+                nw_arr = np.asarray(neg_weights, dtype=np.float32)
+                u_dense = u_dense - 0.25 * (np.dot(nw_arr, neg_mat) / float(np.sum(nw_arr)))
+            u_norm = float(np.linalg.norm(u_dense))
+            eff_emb = (u_dense / u_norm).tolist() if u_norm > 1e-6 else None
+        elif user_embedding and resolved_cand_emb and self_scale > 0:
+            # Nenhum outro item positivo possui embedding: o centroide vinha 100% da própria obra
+            eff_emb = None
+
+        # 3. Remoção analítica na Persona (cluster) à qual a obra pertence
+        eff_personas = base_personas
+        eligible_for_cluster = (
+            library_context["status"] in ("completed", "watching", "plan_to_watch")
+            or (raw_rating is not None and float(raw_rating) >= 2.5)
+        )
+        if eligible_for_cluster and base_personas and self_sparse:
+            from app.recommendation.cluster_manager import _get_cluster_item_weight
+            from app.recommendation.embeddings import calculate_cosine_similarity
+
+            w_self = _get_cluster_item_weight(matched_item)
+            cluster_weights = [
+                _get_cluster_item_weight(it)
+                for it in user_list
+                if getattr(it, "media", None) is not None
+                and (
+                    getattr(it, "status", "") in ("completed", "watching", "plan_to_watch")
+                    or (getattr(it, "rating", None) is not None and float(it.rating) >= 2.5)
+                )
+            ]
+            avg_cluster_w = (
+                sum(cluster_weights) / len(cluster_weights) if cluster_weights else 1.15
+            )
+            self_title = (getattr(self_media, "title", "") or "").strip().lower()
+
+            best_idx: Optional[int] = None
+            best_affinity = -1.0
+            for idx, p in enumerate(base_personas):
+                n_k = int(p.get("item_count") or 0)
+                p_vec = p.get("feature_vector") or {}
+                if n_k <= 1 or not p_vec:
+                    continue
+
+                matched_keys = sum(1 for k in self_sparse if float(p_vec.get(k, 0.0)) > 0.0)
+                overlap = matched_keys / max(1, len(self_sparse))
+                in_samples = any(
+                    str(t).strip().lower() == self_title
+                    for t in (p.get("sample_titles") or [])
+                    if self_title
+                )
+                if overlap < 0.85 and not in_samples:
+                    continue
+
+                p_cent = p.get("centroid_embedding")
+                if p_cent and resolved_cand_emb:
+                    aff = float(calculate_cosine_similarity(p_cent, resolved_cand_emb))
+                else:
+                    aff = overlap
+                if aff > best_affinity:
+                    best_affinity = aff
+                    best_idx = idx
+
+            if best_idx is not None:
+                eff_personas = list(base_personas)
+                target_p = dict(eff_personas[best_idx])
+                n_k = int(target_p.get("item_count") or 2)
+                p_vec = dict(target_p.get("feature_vector") or {})
+                est_w_total = max(w_self + 0.5, (n_k - 1) * avg_cluster_w + w_self)
+
+                type_sum_scaled = float(p_vec.get("type_movie", 0.0)) + float(
+                    p_vec.get("type_tv", 0.0)
+                )
+                scale_factor = (
+                    (type_sum_scaled / (0.8 * est_w_total))
+                    if type_sum_scaled > 0
+                    else (30.0 / max(1.5 * est_w_total * 0.75, 1.0))
+                )
+
+                for k, v in self_sparse.items():
+                    cur_val = float(p_vec.get(k, 0.0))
+                    if cur_val <= 0.0:
+                        continue
+                    new_val = cur_val - (float(v) * w_self * scale_factor)
+                    if new_val > 0.01:
+                        p_vec[k] = new_val
+                    else:
+                        p_vec.pop(k, None)
+
+                if p_vec:
+                    max_p_val = max(p_vec.values())
+                    if max_p_val > 0:
+                        rescale = 30.0 / max_p_val
+                        p_vec = {k: round(val * rescale, 2) for k, val in p_vec.items()}
+                    target_p["feature_vector"] = p_vec
+
+                p_cent = target_p.get("centroid_embedding")
+                if p_cent and resolved_cand_emb:
+                    p_arr = np.asarray(p_cent, dtype=np.float32)
+                    c_arr = np.asarray(resolved_cand_emb, dtype=np.float32)
+                    c_norm = float(np.linalg.norm(c_arr))
+                    p_norm = float(np.linalg.norm(p_arr))
+                    if p_arr.shape == c_arr.shape and c_norm > 1e-6 and p_norm > 1e-6:
+                        p_unit = p_arr / p_norm
+                        c_unit = c_arr / c_norm
+                        unnorm_factor = max(0.5, float(np.dot(p_unit, c_unit)))
+                        adj_p = (est_w_total * unnorm_factor * p_unit) - (w_self * c_unit)
+                        adj_p_norm = float(np.linalg.norm(adj_p))
+                        if adj_p_norm > 1e-5:
+                            target_p["centroid_embedding"] = (adj_p / adj_p_norm).tolist()
+
+                eff_personas[best_idx] = target_p
+
+        library_context["is_leave_one_out"] = True
+        return eff_vec, eff_emb, eff_personas, resolved_cand_emb, library_context
+    except Exception as err:
+        logger.debug(f"Fallback sem Leave-One-Out para {media_type}/{tmdb_id}: {err}")
+        return base_vec, user_embedding, base_personas, resolved_cand_emb, library_context
+
+
+
