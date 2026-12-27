@@ -1037,7 +1037,20 @@ def _is_anchor_genre_coherent(m_obj: Any, cand_genres_canon: set, sim: float) ->
         return True
     from app.recommendation.vector_builder import normalize_genre_to_canonical
     item_genres_canon = set()
-    for g in getattr(m_obj, "genres", []) or []:
+    raw_genres = None
+    if isinstance(m_obj, dict):
+        raw_genres = m_obj.get("genres")
+    else:
+        # Evita lazy-load síncrono (MissingGreenlet) se o objeto ORM já tiver sido expirado após commit()
+        obj_dict = getattr(m_obj, "__dict__", None)
+        if isinstance(obj_dict, dict) and "genres" in obj_dict:
+            raw_genres = obj_dict.get("genres")
+        else:
+            try:
+                raw_genres = getattr(m_obj, "genres", None)
+            except Exception:
+                raw_genres = None
+    for g in raw_genres or []:
         for c_g in normalize_genre_to_canonical(g):
             item_genres_canon.add(c_g)
     if not item_genres_canon:
@@ -1560,7 +1573,9 @@ def build_rich_explanation_tags(
                 continue
 
             # Verifica coerência temática de gênero entre a âncora e o candidato
-            if not _is_anchor_genre_coherent(m_obj, cand_genres_canon, sim):
+            # Se `item` for snapshot dict, prioriza `item` (que contém `genres` copiados) para evitar MissingGreenlet
+            genre_source = item if (isinstance(item, dict) and item.get("genres")) else m_obj
+            if not _is_anchor_genre_coherent(genre_source, cand_genres_canon, sim):
                 continue
 
             fav_mult = 1.12 if is_fav else 1.0

@@ -737,6 +737,14 @@ async def compute_and_save_user_recommendations(
 
             logger.info(f"[RECS-SERVICE] Iniciando geração completa de recomendações para o usuário {user_id_str}...")
 
+            # Captura snapshots em memória ANTES de qualquer commit() interno (evita MissingGreenlet em except/guards)
+            prev_explore = list(record.explore_items or []) if record else []
+            prev_upcoming = dict(record.upcoming_items) if (record and isinstance(record.upcoming_items, dict)) else {}
+            prev_personas = list(record.personas_items or []) if record else []
+            prev_recent_vibe = list(getattr(record, "recent_vibe_items", None) or []) if record else []
+            current_impressions = dict(record.impressions or {}) if record else {}
+            shared_ctx: Dict[str, Any] = {}
+
             # Evolução automática das Personas (HDBSCAN local + Smart Cache should_refresh_cluster_llm)
             try:
                 from app.recommendation.cluster_manager import compute_user_taste_clusters
@@ -744,16 +752,13 @@ async def compute_and_save_user_recommendations(
             except Exception as cluster_err:
                 logger.warning(f"[RECS-SERVICE] Erro ao evoluir personas para {user_id_str}: {cluster_err}")
 
-            current_impressions = dict(record.impressions or {}) if record else {}
-            shared_ctx: Dict[str, Any] = {}
-
             try:
                 explore_data = await get_personalized_recommendations(
                     session, user_id_str, top_k=50, impressions_map=current_impressions, shared_context=shared_ctx
                 )
             except Exception as e:
                 logger.error(f"[RECS-SERVICE] Erro ao gerar explore_recommendations para {user_id_str}: {e}")
-                explore_data = record.explore_items if record else []
+                explore_data = prev_explore
 
             _explore_keys = {(it.get("media_type", "movie"), it.get("id")) for it in (explore_data or []) if isinstance(it, dict)}
 
@@ -762,7 +767,7 @@ async def compute_and_save_user_recommendations(
                 recent_vibe_data = await get_recent_vibe_recommendations(session, user_id_str, top_k=25, exclude_keys=_explore_keys)
             except Exception as e:
                 logger.error(f"[RECS-SERVICE] Erro ao gerar recent_vibe_recommendations para {user_id_str}: {e}")
-                recent_vibe_data = getattr(record, "recent_vibe_items", []) if record else []
+                recent_vibe_data = prev_recent_vibe
 
             _vibe_keys = {(it.get("media_type", "movie"), it.get("id")) for it in (recent_vibe_data or []) if isinstance(it, dict)}
             _cascade_excluded_keys = _explore_keys | _vibe_keys
@@ -771,7 +776,7 @@ async def compute_and_save_user_recommendations(
                 upcoming_data = await get_upcoming_recommendations(session, user_id_str, top_k_per_type=25)
             except Exception as e:
                 logger.error(f"[RECS-SERVICE] Erro ao gerar upcoming_recommendations para {user_id_str}: {e}")
-                upcoming_data = record.upcoming_items if record else {}
+                upcoming_data = prev_upcoming
 
             try:
                 personas_data = await get_persona_recommendations(
@@ -779,7 +784,7 @@ async def compute_and_save_user_recommendations(
                 )
             except Exception as e:
                 logger.error(f"[RECS-SERVICE] Erro ao gerar persona_recommendations para {user_id_str}: {e}")
-                personas_data = record.personas_items if record else []
+                personas_data = prev_personas
 
             # Atualiza mapa de impressões com descanso temporário e retorno (Top 12, cooldown cíclico)
             new_impressions = update_impressions_with_cooldown(current_impressions, explore_data)
@@ -792,20 +797,19 @@ async def compute_and_save_user_recommendations(
             # na tabela user_recommendations (reduzindo a linha JSONB de ~15MB para ~200KB no PostgreSQL)
             # Protege contra sobrescrita por resultado vazio (ex.: falha transitoria do TMDB)
             if record is not None:
-                if not explore_data and record.explore_items:
+                if not explore_data and prev_explore:
                     logger.warning(f"[RECS-SERVICE] explore vazio para {user_id_str}; mantendo versao anterior.")
-                    explore_data = record.explore_items
-                if has_recent_vibe_eligible and not recent_vibe_data and getattr(record, "recent_vibe_items", None):
-                    recent_vibe_data = record.recent_vibe_items
-                if not personas_data and record.personas_items:
-                    personas_data = record.personas_items
+                    explore_data = prev_explore
+                if has_recent_vibe_eligible and not recent_vibe_data and prev_recent_vibe:
+                    recent_vibe_data = prev_recent_vibe
+                if not personas_data and prev_personas:
+                    personas_data = prev_personas
                 _up_empty = not isinstance(upcoming_data, dict) or not (
                     upcoming_data.get("movies") or upcoming_data.get("series") or upcoming_data.get("tv")
                 )
-                _old_up = record.upcoming_items
-                if _up_empty and isinstance(_old_up, dict) and (_old_up.get("movies") or _old_up.get("series") or _old_up.get("tv")):
+                if _up_empty and prev_upcoming and (prev_upcoming.get("movies") or prev_upcoming.get("series") or prev_upcoming.get("tv")):
                     logger.warning(f"[RECS-SERVICE] upcoming vazio para {user_id_str}; mantendo versao anterior.")
-                    upcoming_data = _old_up
+                    upcoming_data = prev_upcoming
 
             sanitize_recommendation_list(explore_data)
             sanitize_recommendation_list(recent_vibe_data)
