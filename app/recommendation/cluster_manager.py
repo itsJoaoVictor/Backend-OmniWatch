@@ -600,6 +600,58 @@ def build_hybrid_cluster_vectors(
     return H, raw_embs
 
 
+def extract_positive_outlier_seeds(
+    items_with_emb: List[Any],
+    labels: np.ndarray,
+    max_seeds: int = 6,
+) -> List[Dict[str, Any]]:
+    """
+    Coleta outliers do HDBSCAN (`label == -1`) que foram bem avaliados pelo usuário
+    (favoritos, nota >= 4.0 ou reassistidos) como `expansion_seeds` para o sub-funil
+    de Novos Horizontes sem deformar os centroides das Personas principais.
+    """
+    candidates: List[Tuple[float, Dict[str, Any]]] = []
+    for idx, lbl in enumerate(labels):
+        if int(lbl) != -1 or idx >= len(items_with_emb):
+            continue
+        it = items_with_emb[idx]
+        media = getattr(it, "media", None)
+        if not media:
+            continue
+        tmdb_id = getattr(media, "tmdb_id", None)
+        media_type = getattr(media, "media_type", "movie") or "movie"
+        if not tmdb_id or media_type not in ("movie", "tv"):
+            continue
+        is_fav = bool(getattr(it, "is_favorite", False))
+        rating = float(getattr(it, "rating", 0.0) or 0.0)
+        rewatch = int(getattr(it, "rewatch_count", 0) or 0)
+        if not (is_fav or rating >= 4.0 or rewatch > 0):
+            continue
+        priority = (3.0 if is_fav else 0.0) + (rating or 3.5) + (2.0 if rewatch > 0 else 0.0)
+        candidates.append((
+            priority,
+            {
+                "tmdb_id": int(tmdb_id),
+                "media_type": media_type,
+                "title": getattr(media, "title", None) or "",
+                "rating": round(rating, 1) if rating > 0 else None,
+            },
+        ))
+
+    candidates.sort(key=lambda x: x[0], reverse=True)
+    seen: Set[Tuple[str, int]] = set()
+    seeds: List[Dict[str, Any]] = []
+    for _, seed in candidates:
+        key = (seed["media_type"], seed["tmdb_id"])
+        if key in seen:
+            continue
+        seen.add(key)
+        seeds.append(seed)
+        if len(seeds) >= max_seeds:
+            break
+    return seeds
+
+
 def _cluster_hybrid_representations(
     H: np.ndarray,
     item_weights: List[float],
@@ -644,17 +696,10 @@ def _cluster_hybrid_representations(
                 labels = np.array([lbl if lbl in top_5 else -1 for lbl in labels])
                 valid_cids = top_5
 
-            # Reatribui pontos de ruído (-1) ao centroide válido mais próximo para que nenhuma obra seja descartada
-            noise_mask = (labels == -1)
-            if np.any(noise_mask):
-                centroids = np.array([np.mean(H[labels == cid], axis=0) for cid in valid_cids])
-                noise_H = H[noise_mask]
-                dists = np.linalg.norm(noise_H[:, np.newaxis, :] - centroids[np.newaxis, :, :], axis=2)
-                nearest_cluster_idx = np.argmin(dists, axis=1)
-                labels[noise_mask] = np.array([valid_cids[idx] for idx in nearest_cluster_idx])
-
+            # Preserva outliers genuínos como -1 para manter as Personas puras
+            # e permitir extração de `expansion_seeds` positivos (Novos Horizontes).
             label_map = {old_id: new_id for new_id, old_id in enumerate(sorted(valid_cids))}
-            remap_labels = np.array([label_map[lbl] for lbl in labels])
+            remap_labels = np.array([label_map[lbl] if lbl >= 0 else -1 for lbl in labels])
             return len(valid_cids), remap_labels
     except Exception as e:
         logger.warning(f"[ClusterManager] HDBSCAN falhou ou não convergiu, usando Spherical K-Means: {e}")
@@ -750,6 +795,8 @@ async def compute_user_taste_clusters(db: AsyncSession, user_id: str) -> List[Di
 
     clusters_list = []
     has_pending_llm = False
+    n_clustered = max(1, int(np.sum(labels >= 0)))
+    expansion_seeds = extract_positive_outlier_seeds(items_with_emb, labels, max_seeds=6)
 
     for cluster_idx in range(k):
         indices = [i for i, lbl in enumerate(labels) if lbl == cluster_idx]
@@ -780,7 +827,7 @@ async def compute_user_taste_clusters(db: AsyncSession, user_id: str) -> List[Di
         else:
             theta_k = 0.55
         theta_k = max(0.40, min(0.75, theta_k))
-        pi_k = float(len(indices) / n_items)
+        pi_k = float(len(indices) / n_clustered)
 
         candidate_cluster = {
             "id": f"persona_{cluster_idx}",
@@ -824,6 +871,9 @@ async def compute_user_taste_clusters(db: AsyncSession, user_id: str) -> List[Di
             candidate_cluster["llm_generated_at"] = matched_old.get("llm_generated_at")
 
         clusters_list.append(candidate_cluster)
+
+    if clusters_list and expansion_seeds:
+        clusters_list[0]["expansion_seeds"] = expansion_seeds
 
     clusters_list.sort(key=lambda x: x["item_count"], reverse=True)
     for idx, c in enumerate(clusters_list):

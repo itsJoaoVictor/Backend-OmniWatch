@@ -50,6 +50,7 @@ async def fetch_discover_candidates(
     user_id: str = None,
     persona_id: Optional[str] = None,
     allowed_media_keys: Optional[Set[Tuple[str, int]]] = None,
+    expansion_seeds: Optional[List[Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
     """
     Recuperação Multi-Funil de Candidatos TMDB (Sub-etapa 2.1 + Ideia 9):
@@ -170,6 +171,21 @@ async def fetch_discover_candidates(
     top_movie_anchors = _select_stratified_anchors([a for a in golden_anchors if a[1] == "movie"], max_count=6)
     top_tv_anchors = _select_stratified_anchors([a for a in golden_anchors if a[1] == "tv"], max_count=6)
     top_anchors = top_movie_anchors + top_tv_anchors
+
+    # Sub-funil Novos Horizontes: injeta até 2 filmes + 2 séries outliers positivos do HDBSCAN
+    if not persona_id and allowed_media_keys is None and expansion_seeds:
+        used_anchor_keys = {(mt, tid) for _, mt, tid in top_anchors}
+        added_exp = {"movie": 0, "tv": 0}
+        for seed in expansion_seeds:
+            s_type = seed.get("media_type", "movie")
+            s_id = seed.get("tmdb_id")
+            if not s_id or s_type not in ("movie", "tv"):
+                continue
+            if added_exp[s_type] >= 2 or (s_type, int(s_id)) in used_anchor_keys:
+                continue
+            top_anchors.append((0.0, s_type, int(s_id)))
+            used_anchor_keys.add((s_type, int(s_id)))
+            added_exp[s_type] += 1
 
     headers = {
         "accept": "application/json",
@@ -1303,6 +1319,12 @@ async def get_personalized_recommendations(
 
     discover_by_persona = ctx.setdefault("discover_by_persona", {})
 
+    # Extrai `expansion_seeds` de outliers positivos do HDBSCAN para o carrossel Explorar
+    user_expansion_seeds: List[Dict[str, Any]] = []
+    for p_c in user_taste_clusters:
+        if isinstance(p_c, dict) and p_c.get("expansion_seeds"):
+            user_expansion_seeds.extend(p_c["expansion_seeds"])
+
     # V2: Se uma Persona específica foi selecionada, direciona os vetores para o polo do cluster
     if persona_id and user_taste_clusters:
         target_persona = next((p for p in user_taste_clusters if str(p.get("id")) == str(persona_id)), None)
@@ -1317,7 +1339,10 @@ async def get_personalized_recommendations(
             discover_by_persona[pid_key] = discover_candidates
     elif user_taste_clusters and len(user_taste_clusters) > 1:
         # Pescaria Multi-Persona para o Carrossel Geral: busca candidatos para o perfil geral + cada faceta
-        tasks = [fetch_discover_candidates(user_vector, db=db, user_id=user_id)]
+        gen_kwargs = {"db": db, "user_id": user_id}
+        if user_expansion_seeds:
+            gen_kwargs["expansion_seeds"] = user_expansion_seeds
+        tasks = [fetch_discover_candidates(user_vector, **gen_kwargs)]
         persona_ids_order = []
         for p in user_taste_clusters:
             pid_key = str(p.get("id"))
@@ -1353,7 +1378,10 @@ async def get_personalized_recommendations(
 
         discover_candidates = _round_robin_by_type(results, "movie") + _round_robin_by_type(results, "tv")
     else:
-        discover_candidates = await fetch_discover_candidates(user_vector, db=db, user_id=user_id)
+        gen_kwargs = {"db": db, "user_id": user_id}
+        if user_expansion_seeds:
+            gen_kwargs["expansion_seeds"] = user_expansion_seeds
+        discover_candidates = await fetch_discover_candidates(user_vector, **gen_kwargs)
 
     # 2. Filter out already watched/watchlisted items and dismissed items usando chave canônica (media_type, tmdb_id)
     from app.tracking.services import get_user_list
