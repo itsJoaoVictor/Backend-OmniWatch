@@ -326,6 +326,8 @@ async def fetch_batch_llm_persona_titles(personas: List[Dict[str, Any]], client:
 
     payload = {
         "model": settings.OPENAI_MODEL,
+        "models": settings.llm_models,
+        "provider": {"require_parameters": True},
         "messages": [
             {"role": "system", "content": PROMPT_BATCH_SYSTEM},
             {"role": "user", "content": prompt_user}

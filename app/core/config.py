@@ -27,12 +27,29 @@ class Settings:
         except Exception:
             return BRASILIA_TZ
     
-    # Fase 6: Embeddings Semânticos via OpenRouter / OpenAI API
+    # Fase 6: Embeddings Semânticos e LLM via OpenRouter / OpenAI API
     OPENAI_API_KEY: str = os.getenv("OPENAI_API_KEY") or os.getenv("OPENROUTER_API_KEY", "")
     OPENAI_BASE_URL: str = os.getenv("OPENAI_BASE_URL", "https://openrouter.ai/api/v1")
-    OPENAI_MODEL: str = os.getenv("OPENAI_MODEL", "deepseek/deepseek-v4-flash-0731")
+    OPENAI_MODEL: str = os.getenv("OPENAI_MODEL", "deepseek/deepseek-v4.1-flash-1214")
+    OPENAI_FALLBACK_MODELS: str = os.getenv(
+        "OPENAI_FALLBACK_MODELS",
+        "deepseek/deepseek-v4.1-flash-1214,z-ai/glm-5.3-flash",
+    )
     OPENAI_MODEL_Embedding: str = os.getenv("OPENAI_MODEL_Embedding", "qwen/qwen3-embedding-8b")
     EMBEDDING_DIM: int = int(os.getenv("EMBEDDING_DIM", "4096"))
+
+    @property
+    def llm_models(self) -> list[str]:
+        """Retorna a cadeia ordenada e sem duplicatas de modelos LLM para fallback nativo no OpenRouter."""
+        ordered: list[str] = []
+        primary = (self.OPENAI_MODEL or "").strip()
+        if primary:
+            ordered.append(primary)
+        for raw in (self.OPENAI_FALLBACK_MODELS or "").split(","):
+            candidate = raw.strip()
+            if candidate and candidate not in ordered:
+                ordered.append(candidate)
+        return ordered
 
     # Sincronização de ocultos (Universos <-> Recomendações) e penalidade consciente de tier
     HIDDEN_SYNC_ENABLED: bool = os.getenv("HIDDEN_SYNC_ENABLED", "True").lower() in ("true", "1", "t")

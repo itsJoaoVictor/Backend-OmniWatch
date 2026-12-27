@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import re
 from typing import Any, Dict, List, Optional
@@ -11,16 +12,39 @@ from app.core.config import settings
 logger = logging.getLogger(__name__)
 
 INSIGHT_SYSTEM_PROMPT = """Você é um curador editorial de filmes e séries do OmniWatch escrevendo em Português do Brasil (pt-BR).
-Sua tarefa é escrever 1 único parágrafo curto (2 a 3 frases, entre 200 e 380 caracteres, no máximo ~65 palavras) explicando de forma humana e natural por que a obra combina com o perfil do usuário.
+Sua tarefa é preencher o campo JSON "insight" com 1 único parágrafo curto (2 a 3 frases, entre 200 e 380 caracteres, no máximo ~65 palavras) explicando de forma humana e natural por que a obra combina com o perfil do usuário.
 
 Regras obrigatórias:
 1. Explique brevemente a dinâmica/proposta da obra usando APENAS os fatos da sinopse e dos gêneros fornecidos (ZERO spoilers, ZERO invenção de enredo).
 2. Conecte essa proposta às obras da biblioteca do usuário fornecidas em "Obras similares" e destaque quais pilares e faceta principal sustentam o match.
 3. Se houver fatores em "O que segurou a nota", cite em poucas palavras o principal ponto que equilibrou a pontuação.
 4. Você PODE usar **negrito** apenas para destacar títulos de obras ou o nome da faceta principal.
-5. PROIBIDO usar títulos, listas/bullet points, raciocínio (<think>), jargões técnicos (como embedding, cosseno, vetor, prior, algoritmo, score esparso) ou qualquer texto em inglês."""
+5. PROIBIDO usar títulos, listas/bullet points, jargões técnicos (como embedding, cosseno, vetor, prior, algoritmo, score esparso) ou qualquer texto em inglês.
+6. Responda ESTRITAMENTE em JSON válido conforme o schema fornecido."""
+
+INSIGHT_JSON_SCHEMA: Dict[str, Any] = {
+    "name": "match_editorial_insight",
+    "strict": True,
+    "schema": {
+        "type": "object",
+        "properties": {
+            "insight": {
+                "type": "string",
+                "description": (
+                    "Parágrafo editorial único em pt-BR (2 a 3 frases, entre 200 e 380 caracteres) "
+                    "conectando a proposta da obra, semelhanças na biblioteca e pilares do match."
+                ),
+            }
+        },
+        "required": ["insight"],
+        "additionalProperties": False,
+    },
+}
 
 _LEAK_TOKENS = (
+    "<think",
+    "</think>",
+    "```",
     "the user",
     "based on the provided",
     "here is",
@@ -59,15 +83,26 @@ def _strip_outer_quotes(text: str) -> str:
     return text
 
 
+def _parse_structured_insight_payload(raw: Optional[str]) -> Optional[str]:
+    """Extrai o campo 'insight' do JSON estrito retornado via Structured Outputs (json_schema)."""
+    if not raw or not isinstance(raw, str):
+        return None
+    try:
+        parsed = json.loads(raw)
+    except (json.JSONDecodeError, TypeError, ValueError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    value = parsed.get("insight")
+    return value if isinstance(value, str) else None
+
+
 def _sanitize_insight_text(raw: Optional[str]) -> Optional[str]:
-    """Limpa raciocínios, cercas markdown e prefixos, validando idioma e tamanho."""
+    """Normaliza espaçamento/prefixos e valida idioma, ausência de vazamentos e tamanho."""
     if not raw or not isinstance(raw, str):
         return None
 
-    text = re.sub(r"<think>.*?</think>", "", raw, flags=re.DOTALL | re.IGNORECASE).strip()
-    text = re.sub(r"^```[a-zA-Z]*\s*", "", text)
-    text = re.sub(r"\s*```$", "", text).strip()
-    text = _strip_outer_quotes(text)
+    text = _strip_outer_quotes(raw.strip())
     text = re.sub(
         r"^(?:análise|resumo|insight|explicação|veredito)\s*:\s*",
         "",
@@ -267,8 +302,10 @@ async def _run_insight_generation(
         "HTTP-Referer": "https://omniwatch.app",
         "X-Title": "OmniWatch",
     }
-    payload = {
+    payload: Dict[str, Any] = {
         "model": settings.OPENAI_MODEL,
+        "models": settings.llm_models,
+        "provider": {"require_parameters": True},
         "messages": [
             {"role": "system", "content": INSIGHT_SYSTEM_PROMPT},
             {
@@ -282,8 +319,12 @@ async def _run_insight_generation(
                 ),
             },
         ],
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": INSIGHT_JSON_SCHEMA,
+        },
         "temperature": 0.45,
-        "max_tokens": 260,
+        "max_tokens": 600,
     }
 
     try:
@@ -293,12 +334,13 @@ async def _run_insight_generation(
                 data = resp.json()
                 choices = data.get("choices") or []
                 raw_content = ((choices[0].get("message") or {}).get("content")) if choices else None
-                sanitized = _sanitize_insight_text(raw_content)
+                extracted = _parse_structured_insight_payload(raw_content)
+                sanitized = _sanitize_insight_text(extracted)
                 if sanitized:
                     match_insight_cache.set(cache_key, {"insight": sanitized, "source": "llm"})
                     _evict_oldest_insights_if_needed()
                     return {"insight": sanitized, "source": "llm", "cached": False}
-                logger.warning("[MatchInsight] Resposta LLM rejeitada na sanitização.")
+                logger.warning("[MatchInsight] Resposta LLM rejeitada no schema/sanitização.")
             else:
                 logger.warning(f"[MatchInsight] LLM retornou HTTP {resp.status_code}")
     except Exception as exc:

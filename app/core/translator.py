@@ -347,6 +347,7 @@ async def _translate_openrouter_llm(
     lang_hint = f" (idioma de origem: {sl})" if sl and sl != "auto" else ""
     payload = {
         "model": settings.OPENAI_MODEL,
+        "models": settings.llm_models,
         "messages": [
             {"role": "system", "content": _SYSTEM_TRANSLATE_PROMPT},
             {"role": "user", "content": f"Traduza para {target_lang}{lang_hint}:\n\n{text_value}"},
