@@ -1229,6 +1229,39 @@ async def record_recommendation_events(
 
         if events_to_add:
             db.add_all(events_to_add)
+            # Atualiza braços do Contextual Bandit Beta-Binomial para sinais explícitos/positivos no Explorar
+            try:
+                feedback_events = [
+                    ev for ev in events_to_add
+                    if ev.carousel_type == "explore" and ev.event_type in ("click", "add_to_list", "completed_high", "dismiss")
+                ]
+                if feedback_events:
+                    from sqlalchemy.future import select
+                    from sqlalchemy.orm.attributes import flag_modified
+                    from app.recommendation.models import UserRecommendation
+                    from app.recommendation.bandit import update_bandit_arms
+
+                    rec_res = await db.execute(
+                        select(UserRecommendation).where(UserRecommendation.user_id == u_uuid)
+                    )
+                    rec_obj = rec_res.scalars().first()
+                    if rec_obj is not None:
+                        tag_by_key = {
+                            (it.get("media_type", "movie"), it.get("id")): (it.get("match_tags") or [])
+                            for it in (rec_obj.explore_items or [])
+                            if isinstance(it, dict)
+                        }
+                        imps = dict(rec_obj.impressions or {})
+                        arms = imps.get("_bandit_arms")
+                        for ev in feedback_events:
+                            tags = tag_by_key.get((ev.media_type, ev.tmdb_id), [])
+                            arm = "discovery" if any("Ponte Narrativa" in str(t) for t in tags) else "affinity"
+                            arms = update_bandit_arms(arms, arm, ev.event_type)
+                        imps["_bandit_arms"] = arms
+                        rec_obj.impressions = imps
+                        flag_modified(rec_obj, "impressions")
+            except Exception as bandit_err:
+                logger.debug(f"[BANDIT] Erro ao atualizar _bandit_arms: {bandit_err}")
             await db.commit()
 
         return {"status": "success", "recorded": len(events_to_add)}

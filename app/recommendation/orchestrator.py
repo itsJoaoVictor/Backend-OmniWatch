@@ -2031,8 +2031,15 @@ async def get_personalized_recommendations(
         in_range_pool = [c for c in pool if float(c.get("match_score") or 0.0) >= min_score]
         working_pool = in_range_pool if len(in_range_pool) >= target else pool
 
-        n_aff = max(1, int(round(target * 0.7)))
-        n_disc = int(round(target * 0.2))
+        # Contextual Bandit Beta-Binomial por funil (mantém ~70/20/10 no prior e adapta conforme cliques/dismisses)
+        from app.recommendation.bandit import sample_explore_quotas
+        from datetime import datetime, timezone
+        _bandit_raw = impressions_map.get("_bandit_arms") if isinstance(impressions_map, dict) else None
+        _day_seed = f"{user_id}:{datetime.now(timezone.utc).timetuple().tm_yday}"
+        w_aff, w_disc, _w_surp = sample_explore_quotas(_bandit_raw, seed=_day_seed)
+
+        n_aff = max(1, int(round(target * w_aff)))
+        n_disc = max(0, int(round(target * w_disc)))
         aff = _cap_per_franchise(select_diverse(working_pool, n_aff * 2), n_aff)
         chosen_ids = {c["id"] for c in aff}
         rest = [c for c in working_pool if c["id"] not in chosen_ids]

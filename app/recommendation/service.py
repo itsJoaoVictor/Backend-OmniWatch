@@ -41,7 +41,7 @@ _user_debounce_tasks: Dict[str, asyncio.Task] = {}
 
 DEFAULT_COOLDOWN_SECONDS = 1200  # 20 minutos de cooldown padrão
 MAX_STALE_SECONDS = 86400        # 24 horas para expiração natural
-CURRENT_RECS_ALGO_VERSION = 14   # v14: âncoras adaptativas (3 fixas + 5 rotacionadas), Prestígio/Joias Escondidas, page 1..3 e semântico 120
+CURRENT_RECS_ALGO_VERSION = 15   # v15: Contextual Bandit Beta-Binomial por funil (_bandit_arms)
 
 # Limites alvo e mínimos de exibição por seção do Explorar (evita queda abaixo do mínimo ao adicionar/dispensar)
 EXPLORE_TARGET_PER_TYPE = 25     # Alvo por formato (25 filmes + 25 séries = 50)
@@ -73,6 +73,7 @@ def update_impressions_with_cooldown(
     """
     raw = dict(current_impressions or {})
     prev_resting_raw = raw.pop("_resting", {})
+    prev_bandit_arms = raw.pop("_bandit_arms", None)
     raw.pop("_algo_version", None)
 
     counts: Dict[str, int] = {
@@ -141,6 +142,8 @@ def update_impressions_with_cooldown(
     result: Dict[str, Any] = dict(counts)
     if next_resting:
         result["_resting"] = next_resting
+    if isinstance(prev_bandit_arms, dict) and prev_bandit_arms:
+        result["_bandit_arms"] = prev_bandit_arms
     result["_algo_version"] = CURRENT_RECS_ALGO_VERSION
     return result
 
@@ -2157,14 +2160,17 @@ async def refresh_explore_media_batch(
         if len(current_impressions) > 250:
             saved_algo_ver = current_impressions.get("_algo_version", CURRENT_RECS_ALGO_VERSION)
             saved_resting = current_impressions.get("_resting")
+            saved_bandit = current_impressions.get("_bandit_arms")
             sorted_imps = sorted(
-                ((k, v) for k, v in current_impressions.items() if k not in ("_algo_version", "_resting") and isinstance(v, (int, float))),
+                ((k, v) for k, v in current_impressions.items() if k not in ("_algo_version", "_resting", "_bandit_arms") and isinstance(v, (int, float))),
                 key=lambda x: x[1],
                 reverse=True,
             )
             current_impressions = dict(sorted_imps[:200])
             if isinstance(saved_resting, dict) and saved_resting:
                 current_impressions["_resting"] = saved_resting
+            if isinstance(saved_bandit, dict) and saved_bandit:
+                current_impressions["_bandit_arms"] = saved_bandit
             current_impressions["_algo_version"] = saved_algo_ver
 
         merged_explore = selected + other_type_items if media_type == "movie" else other_type_items + selected
