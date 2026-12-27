@@ -1477,18 +1477,6 @@ async def get_personalized_recommendations(
             else:
                 top_tags.append(decision_badge)
 
-        # Anti-Fadiga de Carrossel (Impression Freshness - Sub-etapa 4.3 + Ideia 10)
-        # Registra a penalidade de rotação sem distorcer a % real de compatibilidade exibida ao usuário
-        if impressions_map:
-            c_type = c.get("media_type", "movie")
-            c_id = c.get("id")
-            imp_key = f"{c_type}:{c_id}"
-            imp_count = impressions_map.get(imp_key, 0) or impressions_map.get(str(c_id), 0)
-            if imp_count >= 2:
-                repeats = imp_count - 1
-                decay_penalty = min(15.0, repeats * 3.0)
-                c["freshness_penalty"] = decay_penalty
-
         # Exposição de provedores de streaming BR (Sub-etapa 4.3 + Ideia 11)
         br_providers = c.get("flatrate_providers_br") or c.get("watch_providers_br", [])
         c["flatrate_providers_br"] = br_providers
@@ -1587,6 +1575,13 @@ async def get_personalized_recommendations(
         picked.extend(surprise)
         return _cap_per_franchise(picked, target)
 
+    resting_map = (impressions_map or {}).get("_resting") if isinstance(impressions_map, dict) else None
+    resting_keys: Set[str] = (
+        {str(k) for k, v in resting_map.items() if isinstance(v, (int, float)) and v > 0}
+        if (not persona_id and isinstance(resting_map, dict))
+        else set()
+    )
+
     def _finalize_media_section(
         raw_pool: List[Dict[str, Any]],
         target: int,
@@ -1594,13 +1589,25 @@ async def get_personalized_recommendations(
         min_score: float = MIN_COMPATIBILITY_SCORE,
     ) -> List[Dict[str, Any]]:
         """
-        Seleciona, limita franquias e garante que toda sugestão fique no range [min_score, 100%].
-        Se alguma sugestão cair abaixo de min_score ou faltar vaga, substitui por outro candidato do pool dentro do range.
+        Seleciona, limita franquias e garante que toda sugestão fique no range [min_score, 100%],
+        mantendo ordem estrita decrescente de match_score (nunca exibe % menor antes de % maior).
+        Obras em descanso temporário (`_resting`) são omitidas neste ciclo quando há substitutas
+        suficientes no pool ativo, retornando naturalmente ao topo após o cooldown.
         """
         if target <= 0 or not raw_pool:
             return []
-        in_range_raw = [c for c in raw_pool if float(c.get("match_score") or 0.0) >= min_score]
-        base_pool = in_range_raw if len(in_range_raw) >= target else raw_pool
+
+        if resting_keys:
+            active_pool = [c for c in raw_pool if f"{c.get('media_type', mtype)}:{c.get('id')}" not in resting_keys]
+            resting_pool = [c for c in raw_pool if f"{c.get('media_type', mtype)}:{c.get('id')}" in resting_keys]
+        else:
+            active_pool = raw_pool
+            resting_pool = []
+
+        selection_pool = active_pool if active_pool else raw_pool
+
+        in_range_raw = [c for c in selection_pool if float(c.get("match_score") or 0.0) >= min_score]
+        base_pool = in_range_raw if len(in_range_raw) >= target else selection_pool
 
         filtered_pool = _apply_quality_floor(base_pool, target, mtype)
         if persona_id:
@@ -1616,11 +1623,11 @@ async def get_personalized_recommendations(
         picked.sort(key=lambda x: x.get("match_score", 0), reverse=True)
         picked = _cap_per_franchise(picked, target)
 
-        # Backfill 1: substitui/completa prioritariamente com candidatos dentro do range [min_score, 100%]
+        # Backfill 1: substitui/completa prioritariamente com candidatos ativos dentro do range [min_score, 100%]
         if len(picked) < target:
             have_ids = {c.get("id") for c in picked}
             left_in_range = [
-                c for c in raw_pool
+                c for c in selection_pool
                 if c.get("id") not in have_ids
                 and float(c.get("match_score") or 0.0) >= min_score
                 and float(c.get("vote_average") or 0) >= 6.0
@@ -1629,16 +1636,23 @@ async def get_personalized_recommendations(
             left_in_range.sort(key=lambda x: x.get("match_score", 0), reverse=True)
             picked = _cap_per_franchise(picked + left_in_range, target)
 
-        # Backfill 2: qualquer candidato restante dentro do range [min_score, 100%]
+        # Backfill 2: qualquer candidato ativo restante dentro do range [min_score, 100%]
         if len(picked) < target:
             have_ids = {c.get("id") for c in picked}
             left_range_any = [
-                c for c in raw_pool
+                c for c in selection_pool
                 if c.get("id") not in have_ids
                 and float(c.get("match_score") or 0.0) >= min_score
             ]
             left_range_any.sort(key=lambda x: x.get("match_score", 0), reverse=True)
             picked = _cap_per_franchise(picked + left_range_any, target, max_per=3)
+
+        # Backfill 3: se ainda faltarem vagas após descansar itens, traz de volta do pool em descanso
+        if len(picked) < target and resting_pool:
+            have_ids = {c.get("id") for c in picked}
+            left_resting = [c for c in resting_pool if c.get("id") not in have_ids]
+            left_resting.sort(key=lambda x: x.get("match_score", 0), reverse=True)
+            picked = _cap_per_franchise(picked + left_resting, target, max_per=3)
 
         # Fallback final graduado apenas se todo o pool do TMDB tiver menos de `target` obras >= min_score
         if len(picked) < target:

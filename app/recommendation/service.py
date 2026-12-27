@@ -50,6 +50,100 @@ RECENT_VIBE_MIN_ITEMS = 8        # Mínimo visual para "Na Sua Vibe Recente"
 PERSONA_MIN_ITEMS = 8            # Mínimo visual por persona
 UPCOMING_MIN_PER_TYPE = 6        # Mínimo visual por formato em próximos lançamentos
 
+# Rodízio orgânico por descanso temporário (preserva ordem estrita de maior % sem punição permanente)
+IMPRESSION_TOP_WINDOW = 12       # Conta impressão apenas na 1ª dobra (Hero + Pódio + primeira prateleira)
+IMPRESSION_REST_THRESHOLD = 3    # Após 3 aparições seguidas no Top 12, entra em descanso temporário
+IMPRESSION_REST_CYCLES = 2       # Descansa por 2 ciclos de geração e retorna ao topo com contador zerado
+
+
+def update_impressions_with_cooldown(
+    current_impressions: Optional[Dict[str, Any]],
+    explore_items: Optional[List[Dict[str, Any]]],
+    top_window: int = IMPRESSION_TOP_WINDOW,
+    rest_threshold: int = IMPRESSION_REST_THRESHOLD,
+    rest_cycles: int = IMPRESSION_REST_CYCLES,
+) -> Dict[str, Any]:
+    """
+    Atualiza o mapa de impressões com descanso temporário e retorno (cooldown cíclico):
+    - Só contabiliza obras no Top `top_window` (1ª dobra), evitando fatigar cards pouco vistos.
+    - Quando uma obra atinge `rest_threshold` aparições sem ação, entra em `_resting` por
+      `rest_cycles` gerações (dando lugar a novidades no carrossel sem alterar sua % real).
+    - A cada ciclo fora do Top `top_window`, o descanso/contador resfria até voltar a 0,
+      permitindo que obras boas retornem naturalmente ao topo.
+    """
+    raw = dict(current_impressions or {})
+    prev_resting_raw = raw.pop("_resting", {})
+    raw.pop("_algo_version", None)
+
+    counts: Dict[str, int] = {
+        str(k): int(v)
+        for k, v in raw.items()
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and int(v) > 0
+    }
+    resting: Dict[str, int] = {
+        str(k): int(v)
+        for k, v in (prev_resting_raw.items() if isinstance(prev_resting_raw, dict) else [])
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and int(v) > 0
+    }
+
+    # 1. Resfria obras que já estavam em descanso
+    next_resting: Dict[str, int] = {}
+    just_woke_up: Set[str] = set()
+    for key, rem_cycles in resting.items():
+        if rem_cycles > 1:
+            next_resting[key] = rem_cycles - 1
+        else:
+            just_woke_up.add(key)
+            counts.pop(key, None)
+
+    # 2. Identifica obras exibidas na 1ª dobra (Top `top_window`) nesta geração
+    top_keys: Set[str] = set()
+    for it in (explore_items or [])[:top_window]:
+        if not isinstance(it, dict):
+            continue
+        it_type = it.get("media_type", "movie")
+        it_id = it.get("id") or it.get("tmdb_id")
+        if it_id:
+            top_keys.add(f"{it_type}:{it_id}")
+
+    # 3. Atualiza contadores das obras exibidas no Top `top_window`
+    for key in top_keys:
+        if key in next_resting:
+            # Estava em descanso mas precisou preencher vaga (catálogo curto); mantém o descanso
+            continue
+        if key in just_woke_up:
+            counts[key] = 1
+            continue
+        next_cnt = counts.get(key, 0) + 1
+        if next_cnt >= rest_threshold:
+            next_resting[key] = rest_cycles
+            counts.pop(key, None)
+        else:
+            counts[key] = next_cnt
+
+    # 4. Resfria gradualmente obras que ficaram fora do Top `top_window`
+    for key in list(counts.keys()):
+        if key not in top_keys:
+            cooled = counts[key] - 1
+            if cooled <= 0:
+                counts.pop(key, None)
+            else:
+                counts[key] = cooled
+
+    # 5. Limita tamanho do JSONB preservando sempre `_resting` e `_algo_version`
+    if len(counts) > 250:
+        sorted_imps = sorted(counts.items(), key=lambda x: x[1], reverse=True)
+        counts = dict(sorted_imps[:200])
+    if len(next_resting) > 200:
+        sorted_rest = sorted(next_resting.items(), key=lambda x: x[1], reverse=True)
+        next_resting = dict(sorted_rest[:150])
+
+    result: Dict[str, Any] = dict(counts)
+    if next_resting:
+        result["_resting"] = next_resting
+    result["_algo_version"] = CURRENT_RECS_ALGO_VERSION
+    return result
+
 def sanitize_recommendation_item(item: Any) -> Any:
     """
     Remove vetores de embedding e metadados internos pesados de uma obra candidata,
@@ -644,24 +738,8 @@ async def compute_and_save_user_recommendations(
                 logger.error(f"[RECS-SERVICE] Erro ao gerar persona_recommendations para {user_id_str}: {e}")
                 personas_data = record.personas_items if record else []
 
-            # Atualiza mapa de impressões para os itens da vitrine explore (top 30)
-            new_impressions = dict(current_impressions)
-            for it in (explore_data or [])[:30]:
-                it_type = it.get("media_type", "movie")
-                it_id = it.get("id") or it.get("tmdb_id")
-                if it_id:
-                    k = f"{it_type}:{it_id}"
-                    new_impressions[k] = new_impressions.get(k, 0) + 1
-
-            # Limita tamanho do dicionário de impressões para não inflar o JSONB indefinidamente
-            if len(new_impressions) > 250:
-                sorted_imps = sorted(
-                    ((k, v) for k, v in new_impressions.items() if k != "_algo_version"),
-                    key=lambda x: x[1],
-                    reverse=True,
-                )
-                new_impressions = dict(sorted_imps[:200])
-            new_impressions["_algo_version"] = CURRENT_RECS_ALGO_VERSION
+            # Atualiza mapa de impressões com descanso temporário e retorno (Top 12, cooldown cíclico)
+            new_impressions = update_impressions_with_cooldown(current_impressions, explore_data)
 
             # Verifica elegibilidade real de Vibe Recente (completed/watching <= 30 dias)
             from app.recommendation.profile_manager import user_has_recent_vibe_activity
@@ -1941,10 +2019,14 @@ async def refresh_explore_media_batch(
     lgbm_ranker = LightGBMRanker()
     current_impressions = dict(record.impressions or {}) if record else {}
 
-    # Registra impressão nos itens que o usuário acabou de rotacionar
+    # Registra impressão nos itens que o usuário acabou de rotacionar (sem distorcer a % exibida)
     for tid in exclude_set:
         imp_k = f"{media_type}:{tid}"
-        current_impressions[imp_k] = current_impressions.get(imp_k, 0) + 1
+        raw_v = current_impressions.get(imp_k, 0)
+        if isinstance(raw_v, (int, float)) and not isinstance(raw_v, bool):
+            current_impressions[imp_k] = int(raw_v) + 1
+        else:
+            current_impressions[imp_k] = 1
 
     scored: List[Dict[str, Any]] = []
     for c in candidates:
@@ -1993,10 +2075,6 @@ async def refresh_explore_media_batch(
             if pen > 0:
                 score = max(0.0, round(score - pen, 1))
 
-        imp_cnt = current_impressions.get(f"{media_type}:{c.get('id')}", 0)
-        if imp_cnt >= 2:
-            score = max(0.0, round(score - min(15.0, (imp_cnt - 1) * 3.0), 1))
-
         if dec_delta:
             score = max(0.0, min(98.5, round(score + dec_delta, 1)))
         if dec_badge and dec_badge not in tags:
@@ -2030,12 +2108,15 @@ async def refresh_explore_media_batch(
     if record is not None:
         if len(current_impressions) > 250:
             saved_algo_ver = current_impressions.get("_algo_version", CURRENT_RECS_ALGO_VERSION)
+            saved_resting = current_impressions.get("_resting")
             sorted_imps = sorted(
-                ((k, v) for k, v in current_impressions.items() if k != "_algo_version" and isinstance(v, (int, float))),
+                ((k, v) for k, v in current_impressions.items() if k not in ("_algo_version", "_resting") and isinstance(v, (int, float))),
                 key=lambda x: x[1],
                 reverse=True,
             )
             current_impressions = dict(sorted_imps[:200])
+            if isinstance(saved_resting, dict) and saved_resting:
+                current_impressions["_resting"] = saved_resting
             current_impressions["_algo_version"] = saved_algo_ver
 
         merged_explore = selected + other_type_items if media_type == "movie" else other_type_items + selected
@@ -2233,10 +2314,6 @@ async def replenish_explore_media_items(
                 pen = penalty_ctx.score_penalty(cand_emb, candidate=c)
                 if pen > 0:
                     score = max(0.0, round(score - pen, 1))
-
-            imp_cnt = current_impressions.get(f"{media_type}:{cid}", 0)
-            if imp_cnt >= 2:
-                score = max(0.0, round(score - min(15.0, (imp_cnt - 1) * 3.0), 1))
 
             if dec_delta:
                 score = max(0.0, min(98.5, round(score + dec_delta, 1)))
