@@ -714,6 +714,8 @@ async def enrich_candidates_with_details(
                         existing_m = existing_media_map.get(key)
                         if existing_m:
                             existing_m.embedding = emb
+                            if cand_item.get("overview") and not getattr(existing_m, "overview", None):
+                                existing_m.overview = cand_item.get("overview")
                             if cand_item.get("popularity"):
                                 existing_m.popularity = float(cand_item.get("popularity") or 0.0)
                             if cand_item.get("vote_average"):
@@ -734,6 +736,7 @@ async def enrich_candidates_with_details(
                                 tmdb_id=cid,
                                 media_type=mtype,
                                 title=cand_item.get("title") or "Mídia",
+                                overview=cand_item.get("overview"),
                                 poster_path=cand_item.get("poster_path"),
                                 backdrop_path=cand_item.get("backdrop_path"),
                                 original_language=cand_item.get("original_language"),
@@ -785,6 +788,92 @@ async def enrich_candidates_with_details(
                 pass
 
     return list(enriched)
+
+
+def build_canonical_candidate_from_details(tmdb_data: Any, media_type: str, tmdb_id: Optional[int] = None) -> Dict[str, Any]:
+    """
+    Constrói um dicionário canônico de candidato a partir dos detalhes do TMDB,
+    alinhando campos entre o pipeline de /feed e /score/ (datas, genre_ids,
+    runtime, coleção, sinopse e créditos).
+    """
+    def _val(obj: Any, attr: str, default: Any = None) -> Any:
+        if isinstance(obj, dict):
+            return obj.get(attr, default)
+        return getattr(obj, attr, default)
+
+    cid = tmdb_id or _val(tmdb_data, "id")
+    raw_genres = _val(tmdb_data, "genres") or []
+    genre_names = []
+    genre_ids = list(_val(tmdb_data, "genre_ids") or [])
+    for g in raw_genres:
+        g_name = g.get("name") if isinstance(g, dict) else getattr(g, "name", None)
+        g_id = g.get("id") if isinstance(g, dict) else getattr(g, "id", None)
+        genre_names.append(g_name if g_name is not None else g)
+        if g_id is not None and g_id not in genre_ids:
+            genre_ids.append(g_id)
+
+    raw_keywords = _val(tmdb_data, "keywords") or []
+    kw_list = []
+    for kw in raw_keywords:
+        kw_name = kw.get("name") if isinstance(kw, dict) else getattr(kw, "name", None)
+        kw_list.append(kw_name if kw_name is not None else str(kw))
+
+    credits_obj = _val(tmdb_data, "credits")
+    credits_dict = None
+    cast_names: List[str] = []
+    crew_names: List[str] = []
+    if credits_obj:
+        if isinstance(credits_obj, dict):
+            credits_dict = credits_obj
+            raw_cast = credits_obj.get("cast") or []
+            raw_crew = credits_obj.get("crew") or []
+        else:
+            credits_dict = credits_obj.dict() if hasattr(credits_obj, "dict") else None
+            raw_cast = getattr(credits_obj, "cast", None) or []
+            raw_crew = getattr(credits_obj, "crew", None) or []
+        for c in raw_cast[:10]:
+            cname = c.get("name") if isinstance(c, dict) else getattr(c, "name", None)
+            if cname:
+                cast_names.append(cname)
+        for c in raw_crew:
+            job = c.get("job") if isinstance(c, dict) else getattr(c, "job", "")
+            cname = c.get("name") if isinstance(c, dict) else getattr(c, "name", None)
+            if job in ("Director", "Creator") and cname:
+                crew_names.append(cname)
+
+    ep_runtimes = _val(tmdb_data, "episode_run_time") or []
+    runtime_val = _val(tmdb_data, "runtime")
+    if not runtime_val and isinstance(ep_runtimes, list) and ep_runtimes:
+        runtime_val = ep_runtimes[0]
+
+    collection_obj = _val(tmdb_data, "belongs_to_collection")
+    if collection_obj is not None and not isinstance(collection_obj, dict) and hasattr(collection_obj, "dict"):
+        collection_obj = collection_obj.dict()
+
+    return {
+        "id": cid,
+        "title": _val(tmdb_data, "title") or _val(tmdb_data, "name") or "Mídia",
+        "name": _val(tmdb_data, "name"),
+        "media_type": media_type,
+        "overview": _val(tmdb_data, "overview") or "",
+        "release_date": _val(tmdb_data, "release_date"),
+        "first_air_date": _val(tmdb_data, "first_air_date"),
+        "genre_ids": genre_ids,
+        "genres": genre_names,
+        "keywords": raw_keywords,
+        "keywords_list": kw_list,
+        "credits": credits_dict,
+        "cast": cast_names,
+        "crew": crew_names,
+        "original_language": _val(tmdb_data, "original_language") or "",
+        "runtime": int(runtime_val or 0),
+        "vote_average": float(_val(tmdb_data, "vote_average", 0.0) or 0.0),
+        "vote_count": int(_val(tmdb_data, "vote_count", 0) or 0),
+        "popularity": float(_val(tmdb_data, "popularity", 0.0) or 0.0),
+        "poster_path": _val(tmdb_data, "poster_path"),
+        "backdrop_path": _val(tmdb_data, "backdrop_path"),
+        "belongs_to_collection": collection_obj,
+    }
 
 
 def build_candidate_vector(candidate: Dict[str, Any]) -> Dict[str, float]:

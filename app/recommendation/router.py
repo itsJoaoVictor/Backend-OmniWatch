@@ -576,6 +576,63 @@ async def refresh_explore_batch_endpoint(
         raise HTTPException(status_code=500, detail="Erro ao gerar novas sugestões.")
 
 
+async def _persist_media_embedding_bg(
+    media_type: str,
+    tmdb_id: int,
+    candidate_obj: Dict[str, Any],
+    emb: List[float],
+) -> None:
+    """Persiste embedding e overview gerados sob demanda no /score/ sem bloquear a resposta HTTP."""
+    if not emb or not tmdb_id:
+        return
+    try:
+        from sqlalchemy.future import select
+        from app.core.database import AsyncSessionLocal
+        from app.media.models import Media as MediaModel
+        from app.recommendation.vector_search import invalidate_vector_cache
+
+        mtype = "tv" if media_type == "tv" else "movie"
+        async with AsyncSessionLocal() as session:
+            res = await session.execute(
+                select(MediaModel).where(MediaModel.tmdb_id == tmdb_id, MediaModel.media_type == mtype)
+            )
+            existing_m = res.scalars().first()
+            if existing_m:
+                existing_m.embedding = emb
+                if candidate_obj.get("overview") and not getattr(existing_m, "overview", None):
+                    existing_m.overview = candidate_obj.get("overview")
+                if candidate_obj.get("runtime") and not existing_m.runtime:
+                    existing_m.runtime = int(candidate_obj.get("runtime") or 0)
+            else:
+                new_m = MediaModel(
+                    tmdb_id=tmdb_id,
+                    media_type=mtype,
+                    title=candidate_obj.get("title") or "Mídia",
+                    overview=candidate_obj.get("overview"),
+                    poster_path=candidate_obj.get("poster_path"),
+                    backdrop_path=candidate_obj.get("backdrop_path"),
+                    original_language=candidate_obj.get("original_language"),
+                    genres=[
+                        g if isinstance(g, dict) else {"id": 0, "name": str(g)}
+                        for g in (candidate_obj.get("genres") or [])
+                    ],
+                    directors=candidate_obj.get("crew") or [],
+                    main_cast=candidate_obj.get("cast") or [],
+                    keywords=candidate_obj.get("keywords_list") or [],
+                    runtime=int(candidate_obj.get("runtime") or 0),
+                    popularity=float(candidate_obj.get("popularity") or 0.0),
+                    vote_average=float(candidate_obj.get("vote_average") or 0.0),
+                    vote_count=int(candidate_obj.get("vote_count") or 0),
+                    belongs_to_collection=candidate_obj.get("belongs_to_collection"),
+                    embedding=emb,
+                )
+                session.add(new_m)
+            await session.commit()
+            invalidate_vector_cache()
+    except Exception as e:
+        logger.debug(f"[SCORE-EMB] Erro ao persistir embedding em background para {media_type}:{tmdb_id}: {e}")
+
+
 async def _compute_loaded_user_item_score(
     media_type: str,
     tmdb_id: int,
@@ -584,27 +641,35 @@ async def _compute_loaded_user_item_score(
     active_personas: List[Dict[str, Any]],
     cand_emb: Optional[List[float]],
     lgbm_ranker: Any,
+    tmdb_data: Any = None,
+    penalty_ctx: Any = None,
 ):
-    """Calcula a compatibilidade (OmniMatch + LightGBM + Raio-X) usando o contexto do usuário já carregado."""
+    """Calcula a compatibilidade (OmniMatch + LightGBM + DismissPenalty + Raio-X) usando o contexto do usuário já carregado."""
     try:
-        if media_type == "movie":
-            tmdb_data = await fetch_movie_details(tmdb_id)
-        else:
-            tmdb_data = await fetch_tv_details(tmdb_id)
+        if tmdb_data is None:
+            if media_type == "movie":
+                tmdb_data = await fetch_movie_details(tmdb_id)
+            else:
+                tmdb_data = await fetch_tv_details(tmdb_id)
 
-        candidate_obj = {
-            "id": tmdb_id,
-            "title": getattr(tmdb_data, "title", None) or getattr(tmdb_data, "name", "Mídia"),
-            "name": getattr(tmdb_data, "name", None),
-            "media_type": media_type,
-            "genres": [g.name if hasattr(g, "name") else g for g in tmdb_data.genres] if tmdb_data.genres else [],
-            "keywords": tmdb_data.keywords if hasattr(tmdb_data, "keywords") and tmdb_data.keywords else [],
-            "keywords_list": tmdb_data.keywords if hasattr(tmdb_data, "keywords") and tmdb_data.keywords else [],
-            "credits": tmdb_data.credits.dict() if tmdb_data.credits and hasattr(tmdb_data.credits, "dict") else None,
-            "cast": [c.name for c in tmdb_data.credits.cast[:10]] if tmdb_data.credits and tmdb_data.credits.cast else [],
-            "crew": [c.name for c in tmdb_data.credits.crew if getattr(c, "job", "") in ("Director", "Creator")] if tmdb_data.credits and tmdb_data.credits.crew else [],
-            "original_language": getattr(tmdb_data, "original_language", "") or "",
-        }
+        from app.recommendation.orchestrator import build_canonical_candidate_from_details
+        candidate_obj = build_canonical_candidate_from_details(tmdb_data, media_type, tmdb_id=tmdb_id)
+
+        # Divergência #1: gera embedding sob demanda quando obra não está no banco local
+        if not cand_emb:
+            try:
+                from app.recommendation.embeddings import build_text_for_embedding, generate_embedding
+                emb_text = build_text_for_embedding(candidate_obj)
+                generated_emb = await generate_embedding(emb_text)
+                if generated_emb:
+                    cand_emb = generated_emb
+                    try:
+                        asyncio.create_task(_persist_media_embedding_bg(media_type, tmdb_id, candidate_obj, generated_emb))
+                    except RuntimeError:
+                        pass
+            except Exception as emb_err:
+                logger.debug(f"[SCORE-EMB] Fallback sem embedding para {media_type}:{tmdb_id}: {emb_err}")
+
         candidate_vector = build_candidate_vector(candidate_obj)
 
         from app.recommendation.profile_manager import build_leave_one_out_profile_context
@@ -631,8 +696,8 @@ async def _compute_loaded_user_item_score(
             user_embedding=eff_user_embedding,
             candidate_embedding=eff_cand_emb,
             active_personas=eff_active_personas,
-            vote_average=float(getattr(tmdb_data, "vote_average", 0.0) or 0.0),
-            vote_count=int(getattr(tmdb_data, "vote_count", 0) or 0),
+            vote_average=float(candidate_obj.get("vote_average") or 0.0),
+            vote_count=int(candidate_obj.get("vote_count") or 0),
             user_item_count=len(user_list),
             candidate=candidate_obj,
             user_items=user_list,
@@ -674,6 +739,28 @@ async def _compute_loaded_user_item_score(
                     breakdown.setdefault("restraints", []).insert(0, cal_item)
                     breakdown["restraints"] = breakdown["restraints"][:4]
 
+        # Divergência #3: aplica DismissPenaltyContext (idêntico ao /feed) e explica em restraints
+        if penalty_ctx is not None and library_context is None:
+            dismiss_pen = float(penalty_ctx.score_penalty(eff_cand_emb, candidate=candidate_obj) or 0.0)
+            if dismiss_pen > 0:
+                score_before_pen = float(final_score)
+                final_score = max(0.0, round(score_before_pen - dismiss_pen, 1))
+                actual_delta = round(final_score - score_before_pen, 1)
+                if breakdown is not None:
+                    breakdown["score"] = final_score
+                    breakdown["net_adjustment"] = round(
+                        float(final_score) - float(breakdown.get("base_score", omni["match_score"])),
+                        1,
+                    )
+                    if actual_delta < 0:
+                        breakdown.setdefault("restraints", []).insert(0, {
+                            "key": "dismiss_similarity",
+                            "label": "Semelhante a obra dispensada",
+                            "detail": "Afinidade temática ou de franquia com um título que você dispensou anteriormente.",
+                            "delta": actual_delta,
+                        })
+                        breakdown["restraints"] = breakdown["restraints"][:4]
+
         if breakdown is not None and library_context is not None:
             breakdown["is_in_library"] = True
             breakdown["user_status"] = library_context["status"]
@@ -706,8 +793,12 @@ async def _compute_loaded_user_item_score(
         return {"match_score": 0, "match_tags": [], "breakdown": None}, None
 
 
-def _build_user_score_fingerprint(user: User, user_list: List[Any]) -> str:
-    """Gera uma assinatura determinística do perfil de gosto do usuário para cache seguro de compatibilidade."""
+def _build_user_score_fingerprint(
+    user: User,
+    user_list: List[Any],
+    dismissed_records: Optional[List[Any]] = None,
+) -> str:
+    """Gera uma assinatura determinística do perfil de gosto (incluindo dispensados) para cache seguro de compatibilidade."""
     vec = user.feature_vector or {}
     vec_sig = sorted((str(k), round(float(v), 4)) for k, v in vec.items() if isinstance(v, (int, float)))
     emb = user.embedding or []
@@ -727,8 +818,57 @@ def _build_user_score_fingerprint(user: User, user_list: List[Any]) -> str:
         )
         for it in (user_list or [])
     )
-    raw = json.dumps(["v2", vec_sig, emb_sig, clusters_sig, list_sig], separators=(",", ":"))
+    dismissed_sig = sorted(
+        (
+            str(getattr(d, "media_type", "") or ""),
+            int(getattr(d, "tmdb_id", 0) or 0),
+            str(getattr(d, "reason", "") or ""),
+        )
+        for d in (dismissed_records or [])
+    )
+    raw = json.dumps(["v3", vec_sig, emb_sig, clusters_sig, list_sig, dismissed_sig], separators=(",", ":"))
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+async def _load_score_dismiss_context(
+    db: AsyncSession,
+    user_id: str,
+    user_list: List[Any],
+) -> tuple[List[Any], Any]:
+    """Carrega registros dispensados e constrói DismissPenaltyContext idêntico ao /feed."""
+    try:
+        from app.recommendation.service import (
+            get_user_dismissed_records,
+            build_enriched_dismissed_snapshots,
+            DismissPenaltyContext,
+        )
+        dismissed_records = await get_user_dismissed_records(db, user_id)
+        if not dismissed_records:
+            return [], None
+        dismissed_snapshots = await build_enriched_dismissed_snapshots(db, dismissed_records, user_id=user_id)
+        if not dismissed_snapshots:
+            return dismissed_records, None
+        user_item_snapshots = []
+        for it in (user_list or []):
+            m = getattr(it, "media", None)
+            user_item_snapshots.append({
+                "title": getattr(m, "title", None) if m else None,
+                "media_type": getattr(m, "media_type", "movie") if m else "movie",
+                "embedding": getattr(m, "embedding", None) if m else None,
+                "content_format": getattr(m, "content_format", None) if m else None,
+                "content_tier": getattr(m, "content_tier", None) if m else None,
+                "decision_metadata": getattr(m, "decision_metadata", None) if m else None,
+                "runtime": getattr(m, "runtime", 0) if m else 0,
+                "genres": getattr(m, "genres", []) if m else [],
+                "media_obj": m,
+                "rating": getattr(it, "rating", None),
+                "status": getattr(it, "status", None),
+                "is_favorite": getattr(it, "is_favorite", False),
+                "rewatch_count": getattr(it, "rewatch_count", 0) or 0,
+            })
+        return dismissed_records, DismissPenaltyContext(dismissed_snapshots, user_items=user_item_snapshots)
+    except Exception:
+        return [], None
 
 
 async def _compute_item_score_bundle(
@@ -751,7 +891,8 @@ async def _compute_item_score_bundle(
     except Exception:
         pass
 
-    profile_fp = _build_user_score_fingerprint(user, user_list)
+    dismissed_records, penalty_ctx = await _load_score_dismiss_context(db, current_user_id, user_list)
+    profile_fp = _build_user_score_fingerprint(user, user_list, dismissed_records=dismissed_records)
     score_cache_key = f"{current_user_id}:{profile_fp}:{media_type}:{tmdb_id}"
     cached_bundle, is_stale = match_score_cache.get_with_status(score_cache_key)
     if cached_bundle is not None and not is_stale:
@@ -785,6 +926,7 @@ async def _compute_item_score_bundle(
         active_personas=active_personas,
         cand_emb=cand_emb,
         lgbm_ranker=lgbm_ranker,
+        penalty_ctx=penalty_ctx,
     )
     if bundle[0].get("match_score", 0) > 0:
         match_score_cache.set(score_cache_key, bundle)
@@ -840,7 +982,8 @@ async def get_batch_item_scores(
         except Exception:
             pass
 
-        profile_fp = _build_user_score_fingerprint(user, user_list)
+        dismissed_records, penalty_ctx = await _load_score_dismiss_context(db, current_user_id, user_list)
+        profile_fp = _build_user_score_fingerprint(user, user_list, dismissed_records=dismissed_records)
         scores_map: Dict[str, Any] = {}
         uncached_pairs: List[tuple[str, int]] = []
 
@@ -887,6 +1030,42 @@ async def get_batch_item_scores(
 
         semaphore = asyncio.Semaphore(BATCH_TMDB_CONCURRENCY)
 
+        async def _fetch_details(mtype: str, tid: int):
+            async with semaphore:
+                try:
+                    data = await (fetch_movie_details(tid) if mtype == "movie" else fetch_tv_details(tid))
+                    return mtype, tid, data
+                except Exception:
+                    return mtype, tid, None
+
+        fetched_details = await asyncio.gather(
+            *(_fetch_details(mtype, tid) for mtype, tid in uncached_pairs)
+        )
+        details_by_pair = {(mtype, tid): data for mtype, tid, data in fetched_details}
+
+        # Divergência #1 em lote: 1 único generate_embeddings_batch para os itens sem embedding local
+        from app.recommendation.orchestrator import build_canonical_candidate_from_details
+        missing_emb_items: List[tuple[str, int, Dict[str, Any], str]] = []
+        for mtype, tid in uncached_pairs:
+            if not embeddings_by_pair.get((mtype, tid)) and details_by_pair.get((mtype, tid)) is not None:
+                c_obj = build_canonical_candidate_from_details(details_by_pair[(mtype, tid)], mtype, tmdb_id=tid)
+                from app.recommendation.embeddings import build_text_for_embedding
+                missing_emb_items.append((mtype, tid, c_obj, build_text_for_embedding(c_obj)))
+
+        if missing_emb_items:
+            try:
+                from app.recommendation.embeddings import generate_embeddings_batch
+                batch_embs = await generate_embeddings_batch([row[3] for row in missing_emb_items])
+                for (mtype, tid, c_obj, _), new_emb in zip(missing_emb_items, batch_embs):
+                    if new_emb:
+                        embeddings_by_pair[(mtype, tid)] = new_emb
+                        try:
+                            asyncio.create_task(_persist_media_embedding_bg(mtype, tid, c_obj, new_emb))
+                        except RuntimeError:
+                            pass
+            except Exception as batch_err:
+                logger.debug(f"[SCORE-BATCH-EMB] Erro no batch de embeddings: {batch_err}")
+
         async def _score_one(mtype: str, tid: int):
             async with semaphore:
                 item_payload, item_snapshot = await _compute_loaded_user_item_score(
@@ -897,6 +1076,8 @@ async def get_batch_item_scores(
                     active_personas=active_personas,
                     cand_emb=embeddings_by_pair.get((mtype, tid)),
                     lgbm_ranker=lgbm_ranker,
+                    tmdb_data=details_by_pair.get((mtype, tid)),
+                    penalty_ctx=penalty_ctx,
                 )
                 return mtype, tid, item_payload, item_snapshot
 

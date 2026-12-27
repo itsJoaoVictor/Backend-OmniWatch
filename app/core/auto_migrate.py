@@ -651,6 +651,10 @@ async def run_auto_migrations():
                 ADD COLUMN IF NOT EXISTS decision_metadata JSONB;
             """))
             await session.execute(text("""
+                ALTER TABLE media
+                ADD COLUMN IF NOT EXISTS overview TEXT;
+            """))
+            await session.execute(text("""
                 ALTER TABLE universe_items
                 ADD COLUMN IF NOT EXISTS content_format VARCHAR;
             """))

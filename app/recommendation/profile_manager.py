@@ -694,19 +694,23 @@ def build_leave_one_out_profile_context(
                 type_sum_scaled = float(p_vec.get("type_movie", 0.0)) + float(
                     p_vec.get("type_tv", 0.0)
                 )
-                scale_factor = (
-                    (type_sum_scaled / (0.8 * est_w_total))
-                    if type_sum_scaled > 0
-                    else (30.0 / max(1.5 * est_w_total * 0.75, 1.0))
+                type_sublinear_est = math.log1p(0.8 * est_w_total)
+                scale_30 = (
+                    (type_sum_scaled / type_sublinear_est)
+                    if (type_sum_scaled > 0 and type_sublinear_est > 0)
+                    else (30.0 / max(math.log1p(1.5 * est_w_total * 0.75), 0.1))
                 )
 
                 for k, v in self_sparse.items():
                     cur_val = float(p_vec.get(k, 0.0))
                     if cur_val <= 0.0:
                         continue
-                    new_val = cur_val - (float(v) * w_self * scale_factor)
-                    if new_val > 0.01:
-                        p_vec[k] = new_val
+                    old_sublinear = cur_val / scale_30
+                    old_raw = math.expm1(max(0.0, old_sublinear))
+                    new_raw = max(0.0, old_raw - (float(v) * w_self))
+                    new_sublinear = math.log1p(new_raw)
+                    if new_sublinear > 0.01:
+                        p_vec[k] = new_sublinear * scale_30
                     else:
                         p_vec.pop(k, None)
 

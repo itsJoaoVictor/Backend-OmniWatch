@@ -183,7 +183,13 @@ def build_cluster_feature_vector(cluster_media: List[Any], weights: Optional[Lis
             cluster_vec[k] = cluster_vec.get(k, 0.0) + (v * w)
 
     if cluster_vec:
-        max_val = max(cluster_vec.values())
+        # Escala sublinear alinhada com profile_manager.sublinear_scale (evita que gêneros dominantes esmaguem subgêneros/talentos)
+        cluster_vec = {
+            k: math.copysign(math.log1p(abs(v)), v)
+            for k, v in cluster_vec.items()
+            if abs(v) > 0.0
+        }
+        max_val = max((abs(v) for v in cluster_vec.values()), default=0.0)
         if max_val > 0:
             scale = 30.0 / max_val
             cluster_vec = {k: round(v * scale, 2) for k, v in cluster_vec.items()}

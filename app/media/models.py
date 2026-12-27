@@ -11,6 +11,7 @@ class Media(Base):
     tmdb_id = Column(Integer, index=True, nullable=False)
     media_type = Column(String, nullable=False, index=True)
     title = Column(String, nullable=False)
+    overview = Column(String, nullable=True)
     poster_path = Column(String, nullable=True)
     backdrop_path = Column(String, nullable=True)
     original_language = Column(String, nullable=True)
