@@ -676,6 +676,33 @@ async def run_auto_migrations():
                 ALTER TABLE friend_recommendations
                 ADD COLUMN IF NOT EXISTS recipient_archived BOOLEAN NOT NULL DEFAULT FALSE;
             """))
+            # Corrige índice legado único em media.tmdb_id (afe599a11cf0) para não bloquear colisão cross-mídia (filme/série com mesmo tmdb_id)
+            await session.execute(text("""
+                DO $$
+                DECLARE
+                    is_uniq BOOLEAN;
+                BEGIN
+                    SELECT ix.indisunique INTO is_uniq
+                    FROM pg_class i
+                    JOIN pg_index ix ON ix.indexrelid = i.oid
+                    JOIN pg_class t ON t.oid = ix.indrelid
+                    WHERE t.relname = 'media' AND i.relname = 'ix_media_tmdb_id';
+
+                    IF is_uniq THEN
+                        DROP INDEX IF EXISTS ix_media_tmdb_id;
+                        CREATE INDEX ix_media_tmdb_id ON media (tmdb_id);
+                    END IF;
+
+                    IF NOT EXISTS (
+                        SELECT 1 FROM pg_constraint
+                        WHERE conname = 'uq_media_tmdb_media_type'
+                          AND conrelid = 'media'::regclass
+                    ) THEN
+                        ALTER TABLE media
+                        ADD CONSTRAINT uq_media_tmdb_media_type UNIQUE (tmdb_id, media_type);
+                    END IF;
+                END $$;
+            """))
             await session.commit()
             logger.info("✅ [AutoMigrate] Colunas 'origin', 'content_format', 'content_tier', 'recipient_archived' e índices validados.")
 
