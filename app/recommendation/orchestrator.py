@@ -44,6 +44,84 @@ TV_GENRE_MAP = {
     "talk": "10767", "talk show": "10767",
 }
 
+def compute_adaptive_anchor_floor(ratings: List[float]) -> float:
+    """
+    Calcula o piso adaptativo de nota para âncoras de ouro:
+    - < 5 notas: usa padrão 4.0
+    - Caso contrário: max(3.5, min(4.0, média_do_usuário + 0.5))
+      (alinhado com o rótulo 'legal' em 3.5★ no frontend).
+    """
+    valid = [float(r) for r in (ratings or []) if r is not None and float(r) > 0]
+    if len(valid) < 5:
+        return 4.0
+    avg_r = sum(valid) / len(valid)
+    return round(max(3.5, min(4.0, avg_r + 0.5)), 2)
+
+
+def _select_rotating_anchors(
+    anchors_list: List[Any],
+    fixed_count: int = 3,
+    rotating_count: int = 5,
+    seed_key: str = "",
+) -> List[Tuple[float, str, int]]:
+    """
+    Seleciona `fixed_count` âncoras fixas (1 por gênero primário distinto, maior prioridade)
+    + `rotating_count` âncoras rotacionadas deterministicamente por ciclo (`seed_key`),
+    priorizando primeiro gêneros ainda não cobertos pelas fixas e depois amostragem ponderada
+    pela prioridade sem reposição.
+    """
+    import random
+
+    selected: List[Tuple[float, str, int]] = []
+    seen_ids: Set[int] = set()
+    used_genres: Set[str] = set()
+
+    # 1. Fixas: 1 melhor obra de cada gênero primário distinto
+    for prio, mt, tid, pg in anchors_list:
+        if tid not in seen_ids and pg not in used_genres:
+            selected.append((prio, mt, tid))
+            seen_ids.add(tid)
+            used_genres.add(pg)
+            if len(selected) >= fixed_count:
+                break
+
+    if len(selected) < fixed_count:
+        for prio, mt, tid, _ in anchors_list:
+            if tid not in seen_ids:
+                selected.append((prio, mt, tid))
+                seen_ids.add(tid)
+                if len(selected) >= fixed_count:
+                    break
+
+    # 2. Rotacionadas: Grupo A (gêneros descobertos) -> Grupo B (demais bem avaliadas)
+    remaining = [(prio, mt, tid, pg) for prio, mt, tid, pg in anchors_list if tid not in seen_ids]
+    if not remaining or rotating_count <= 0:
+        return selected
+
+    group_a = [a for a in remaining if a[3] not in used_genres]
+    group_b = [a for a in remaining if a[3] in used_genres]
+    rng = random.Random(seed_key)
+
+    def _weighted_sample(pool: List[Any], count: int) -> List[Tuple[float, str, int]]:
+        chosen: List[Tuple[float, str, int]] = []
+        avail = list(pool)
+        while avail and len(chosen) < count:
+            weights = [max(0.1, float(a[0])) for a in avail]
+            picked = rng.choices(avail, weights=weights, k=1)[0]
+            avail.remove(picked)
+            if picked[2] not in seen_ids:
+                seen_ids.add(picked[2])
+                chosen.append((picked[0], picked[1], picked[2]))
+        return chosen
+
+    rot_picked = _weighted_sample(group_a, rotating_count)
+    if len(rot_picked) < rotating_count:
+        rot_picked.extend(_weighted_sample(group_b, rotating_count - len(rot_picked)))
+
+    selected.extend(rot_picked)
+    return selected
+
+
 async def fetch_discover_candidates(
     user_vector: Dict[str, float],
     db=None,
@@ -66,6 +144,8 @@ async def fetch_discover_candidates(
 
     user_items = []
     golden_anchors = []
+    fallback_anchors = []
+    user_ratings_all: List[float] = []
     known_collection_ids = set()
     signature_director_ids = set()
     dealbreaker_genre_ids = []
@@ -80,6 +160,13 @@ async def fetch_discover_candidates(
         try:
             from app.tracking.services import get_user_list
             user_items = await get_user_list(db, user_id)
+
+            # 1ª passada: calcula piso adaptativo de nota por usuário: max(3.5, min(4.0, média + 0.5))
+            for li in user_items:
+                r_raw = getattr(li, "rating", None)
+                if r_raw is not None and float(r_raw) > 0:
+                    user_ratings_all.append(float(r_raw))
+            anchor_floor = compute_adaptive_anchor_floor(user_ratings_all)
 
             for list_item in user_items:
                 media = list_item.media
@@ -98,29 +185,34 @@ async def fetch_discover_candidates(
                     continue
 
                 is_fav = getattr(list_item, "is_favorite", False)
-                rating = getattr(list_item, "rating", 0.0) or 0.0
+                rating = float(getattr(list_item, "rating", 0.0) or 0.0)
                 rewatch = getattr(list_item, "rewatch_count", 0) or 0
+                status = str(getattr(list_item, "status", "") or "")
 
-                # Âncoras de ouro: favoritas, ratings >= 4.0, reassistidas, ou seeds explícitas da vibe recente
-                if is_fav or rating >= 4.0 or rewatch > 0 or allowed_media_keys is not None:
+                primary_g = "geral"
+                media_canons: List[str] = []
+                if media.genres and isinstance(media.genres, list):
+                    for g_entry in media.genres:
+                        canons = normalize_genre_to_canonical(g_entry)
+                        if canons:
+                            media_canons.extend(canons)
+                    if media_canons:
+                        primary_g = media_canons[0]
+                if persona_focus_genres:
+                    if not (set(media_canons) & persona_focus_genres):
+                        continue
+                    for mc in media_canons:
+                        if mc in persona_focus_genres:
+                            primary_g = mc
+                            break
+
+                # Âncoras de ouro: favoritas, rating >= piso adaptativo (3.5..4.0), reassistidas ou seeds da vibe recente
+                if is_fav or rating >= anchor_floor or rewatch > 0 or allowed_media_keys is not None:
                     priority = (3.0 if is_fav else 0.0) + (rating or 3.5) + (2.0 if rewatch > 0 else 0.0)
-                    primary_g = "geral"
-                    media_canons: List[str] = []
-                    if media.genres and isinstance(media.genres, list):
-                        for g_entry in media.genres:
-                            canons = normalize_genre_to_canonical(g_entry)
-                            if canons:
-                                media_canons.extend(canons)
-                        if media_canons:
-                            primary_g = media_canons[0]
-                    if persona_focus_genres:
-                        if not (set(media_canons) & persona_focus_genres):
-                            continue
-                        for mc in media_canons:
-                            if mc in persona_focus_genres:
-                                primary_g = mc
-                                break
                     golden_anchors.append((priority, media.media_type, media.tmdb_id, primary_g))
+                elif rating >= 3.5 or (status == "completed" and (rating == 0.0 or rating >= 3.5)):
+                    fb_prio = rating if rating > 0 else 3.2
+                    fallback_anchors.append((fb_prio, media.media_type, media.tmdb_id, primary_g))
 
                 if getattr(media, "collection_tmdb_id", None):
                     known_collection_ids.add(media.collection_tmdb_id)
@@ -144,32 +236,29 @@ async def fetch_discover_candidates(
 
     without_genres_str = ",".join(set(dealbreaker_genre_ids)) if dealbreaker_genre_ids else None
 
-    # Seleção estratificada de âncoras de ouro por gênero primário (evita monotonia de um único gênero)
+    # Seleção adaptativa com 3 âncoras fixas (núcleo estratificado) + 5 rotacionadas por dia (ponderadas)
+    from datetime import datetime, timezone
+    day_of_year = datetime.now(timezone.utc).timetuple().tm_yday
+    discover_page = (day_of_year % 3) + 1
+    br_page = (day_of_year % 2) + 1
+    br_sort = "vote_average.desc" if (day_of_year % 2 == 1) else "popularity.desc"
+
     golden_anchors.sort(key=lambda x: x[0], reverse=True)
+    fallback_anchors.sort(key=lambda x: x[0], reverse=True)
 
-    def _select_stratified_anchors(anchors_list: List[Any], max_count: int = 6) -> List[Tuple[float, str, int]]:
-        selected: List[Tuple[float, str, int]] = []
-        seen_ids: Set[int] = set()
-        used_genres: Set[str] = set()
-        # 1º passe: melhor âncora de cada gênero primário distinto
-        for prio, mt, tid, pg in anchors_list:
-            if tid not in seen_ids and pg not in used_genres:
-                selected.append((prio, mt, tid))
-                seen_ids.add(tid)
-                used_genres.add(pg)
-                if len(selected) >= max_count:
-                    return selected
-        # 2º passe: completa vagas restantes por prioridade
-        for prio, mt, tid, _ in anchors_list:
-            if tid not in seen_ids:
-                selected.append((prio, mt, tid))
-                seen_ids.add(tid)
-                if len(selected) >= max_count:
-                    break
-        return selected
+    movie_pool = [a for a in golden_anchors if a[1] == "movie"]
+    if len(movie_pool) < 8:
+        movie_pool = movie_pool + [a for a in fallback_anchors if a[1] == "movie"]
+    tv_pool = [a for a in golden_anchors if a[1] == "tv"]
+    if len(tv_pool) < 8:
+        tv_pool = tv_pool + [a for a in fallback_anchors if a[1] == "tv"]
 
-    top_movie_anchors = _select_stratified_anchors([a for a in golden_anchors if a[1] == "movie"], max_count=6)
-    top_tv_anchors = _select_stratified_anchors([a for a in golden_anchors if a[1] == "tv"], max_count=6)
+    top_movie_anchors = _select_rotating_anchors(
+        movie_pool, fixed_count=3, rotating_count=5, seed_key=f"{user_id}:{day_of_year}:movie"
+    )
+    top_tv_anchors = _select_rotating_anchors(
+        tv_pool, fixed_count=3, rotating_count=5, seed_key=f"{user_id}:{day_of_year}:tv"
+    )
     top_anchors = top_movie_anchors + top_tv_anchors
 
     # Sub-funil Novos Horizontes: injeta até 2 filmes + 2 séries outliers positivos do HDBSCAN
@@ -288,7 +377,7 @@ async def fetch_discover_candidates(
                 "vote_average.gte": 6.8 if idx_q == 0 else 6.6,
                 "vote_count.gte": 150 if idx_q == 0 else 120,
                 "sort_by": "popularity.desc",
-                "page": 1
+                "page": discover_page if idx_q == 0 else 1,
             }
             if without_genres_str:
                 m_params["without_genres"] = without_genres_str
@@ -296,13 +385,35 @@ async def fetch_discover_candidates(
                 m_params["with_original_language"] = lang_pref
             funnel_2_tasks.append(fetch_endpoint(client, "/discover/movie", "movie", m_params))
 
+        # Eixo Prestígio + Joias Escondidas (filmes) para fugir do top-20 comercial repetitivo
+        if m_genre_queries:
+            prestige_m = {
+                "with_genres": m_genre_queries[0],
+                "vote_count.gte": 400,
+                "sort_by": "vote_average.desc",
+                "page": discover_page,
+            }
+            gems_m = {
+                "with_genres": m_genre_queries[0],
+                "vote_average.gte": 7.3,
+                "vote_count.gte": 80,
+                "vote_count.lte": 1500,
+                "sort_by": "vote_average.desc",
+                "page": (day_of_year % 2) + 1,
+            }
+            if without_genres_str:
+                prestige_m["without_genres"] = without_genres_str
+                gems_m["without_genres"] = without_genres_str
+            funnel_2_tasks.append(fetch_endpoint(client, "/discover/movie", "movie", prestige_m))
+            funnel_2_tasks.append(fetch_endpoint(client, "/discover/movie", "movie", gems_m))
+
         for idx_q, wg_tv in enumerate(tv_genre_queries):
             tv_params = {
                 "with_genres": wg_tv,
                 "vote_average.gte": 6.8 if idx_q == 0 else 6.6,
                 "vote_count.gte": 80 if idx_q == 0 else 60,
                 "sort_by": "popularity.desc",
-                "page": 1
+                "page": discover_page if idx_q == 0 else 1,
             }
             if without_genres_str:
                 tv_params["without_genres"] = without_genres_str
@@ -310,11 +421,33 @@ async def fetch_discover_candidates(
                 tv_params["with_original_language"] = lang_pref
             funnel_2_tasks.append(fetch_endpoint(client, "/discover/tv", "tv", tv_params))
 
+        # Eixo Prestígio + Joias Escondidas (séries)
+        if tv_genre_queries:
+            prestige_tv = {
+                "with_genres": tv_genre_queries[0],
+                "vote_count.gte": 200,
+                "sort_by": "vote_average.desc",
+                "page": discover_page,
+            }
+            gems_tv = {
+                "with_genres": tv_genre_queries[0],
+                "vote_average.gte": 7.3,
+                "vote_count.gte": 80,
+                "vote_count.lte": 1500,
+                "sort_by": "vote_average.desc",
+                "page": (day_of_year % 2) + 1,
+            }
+            if without_genres_str:
+                prestige_tv["without_genres"] = without_genres_str
+                gems_tv["without_genres"] = without_genres_str
+            funnel_2_tasks.append(fetch_endpoint(client, "/discover/tv", "tv", prestige_tv))
+            funnel_2_tasks.append(fetch_endpoint(client, "/discover/tv", "tv", gems_tv))
+
         # === FUNIL 3: Franquias & Autoria Cruzada (15%) ===
         funnel_3_tasks = []
-        for col_id in list(known_collection_ids)[:3]:
+        for col_id in sorted(known_collection_ids)[:3]:
             funnel_3_tasks.append(fetch_endpoint(client, f"/collection/{col_id}", "movie", {}))
-        for p_id in list(signature_director_ids)[:3]:
+        for p_id in sorted(signature_director_ids)[:3]:
             funnel_3_tasks.append(fetch_endpoint(client, f"/person/{p_id}/combined_credits", None, {}))
 
         # === FUNIL 4: Momentum & Streaming BR (15%) ===
@@ -324,16 +457,16 @@ async def fetch_discover_candidates(
             "with_watch_monetization_types": "flatrate",
             "vote_average.gte": 6.5,
             "vote_count.gte": 100,
-            "sort_by": "popularity.desc",
-            "page": 1
+            "sort_by": br_sort,
+            "page": br_page,
         }))
         funnel_4_tasks.append(fetch_endpoint(client, "/discover/tv", "tv", {
             "watch_region": "BR",
             "with_watch_monetization_types": "flatrate",
             "vote_average.gte": 6.5,
             "vote_count.gte": 50,
-            "sort_by": "popularity.desc",
-            "page": 1
+            "sort_by": br_sort,
+            "page": br_page,
         }))
         if not persona_id and allowed_media_keys is None:
             funnel_4_tasks.append(fetch_endpoint(client, "/trending/all/week", None, {"page": 1}))
@@ -1499,7 +1632,7 @@ async def get_personalized_recommendations(
                             if cid and cid not in seen_sem_ids:
                                 seen_sem_ids.add(cid)
                                 merged_sem.append(cand)
-                return merged_sem[:80]
+                return merged_sem[:120]
 
             return await search_semantic_candidates(
                 db=db,

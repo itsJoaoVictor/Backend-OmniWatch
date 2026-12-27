@@ -561,10 +561,12 @@ def compute_omnimatch_score(
                 })
 
     # Penalidade para idioma estrangeiro de nicho sem qualquer histórico na biblioteca
+    # Suavizada para obras internacionalmente aclamadas (vc >= 500 e WR >= 7.5) ou forte match semântico (>= 72)
     cand_lang = (candidate.get("original_language") or "").lower() if candidate else ""
     if cand_lang and cand_lang not in ["en", "pt", "ja"]:
         user_lang_aff = user_vector.get(f"lang_{cand_lang}", 0.0)
-        if user_lang_aff <= 0.0 and vc < 150:
+        is_acclaimed_intl = (vc >= 500 and wr >= 7.5) or (used_sem_score is not None and used_sem_score >= 72.0)
+        if user_lang_aff <= 0.0 and vc < 150 and not is_acclaimed_intl:
             phi_before = phi
             phi = phi * 0.80
             delta = round(phi - phi_before, 1)
@@ -578,10 +580,11 @@ def compute_omnimatch_score(
                 })
 
     # 2. Penalidade de Gêneros Residuais / Quase Inexistentes na Biblioteca
-    # Ex: Doramas de Romance melodramático para usuários cujo perfil tem < 3% de Romance
+    # Suavizada quando a obra tem alta aclamação (WR >= 7.6) ou forte afinidade semântica (>= 72)
     cand_gids = (candidate.get("genre_ids") or []) if candidate else []
     is_primarily_romance = bool(cand_gids and cand_gids[0] in [10749, 10766])
-    if is_primarily_romance and user_item_count >= 30:
+    high_acclaim_or_sem = wr >= 7.6 or (used_sem_score is not None and used_sem_score >= 72.0)
+    if is_primarily_romance and user_item_count >= 30 and not high_acclaim_or_sem:
         romance_weight = user_vector.get("genre_romance", 0.0)
         genre_vals = [v for k, v in user_vector.items() if k.startswith("genre_")]
         top_genres_avg = (sum(sorted(genre_vals, reverse=True)[:3]) / 3.0) if genre_vals else 5.0

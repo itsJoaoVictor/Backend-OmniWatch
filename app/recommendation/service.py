@@ -41,7 +41,7 @@ _user_debounce_tasks: Dict[str, asyncio.Task] = {}
 
 DEFAULT_COOLDOWN_SECONDS = 1200  # 20 minutos de cooldown padrão
 MAX_STALE_SECONDS = 86400        # 24 horas para expiração natural
-CURRENT_RECS_ALGO_VERSION = 13   # v13: expansion_seeds via outliers positivos do HDBSCAN (Novos Horizontes)
+CURRENT_RECS_ALGO_VERSION = 14   # v14: âncoras adaptativas (3 fixas + 5 rotacionadas), Prestígio/Joias Escondidas, page 1..3 e semântico 120
 
 # Limites alvo e mínimos de exibição por seção do Explorar (evita queda abaixo do mínimo ao adicionar/dispensar)
 EXPLORE_TARGET_PER_TYPE = 25     # Alvo por formato (25 filmes + 25 séries = 50)
