@@ -1441,6 +1441,20 @@ async def get_personalized_recommendations(
     raw_movies = [c for c in scored_candidates if c.get("media_type") == "movie"]
     raw_tv = [c for c in scored_candidates if c.get("media_type") == "tv"]
 
+    # 4.5. Segundo Estágio: Cross-Encoder Neural Reranking em paralelo (Filmes e Séries)
+    # Promove pontes narrativas fora do gênero dominante e rebaixa falsos positivos superficiais
+    if not persona_id and settings.RERANK_ENABLED:
+        from app.recommendation.reranker import apply_neural_rerank, build_explore_rerank_query
+        explore_rerank_query = build_explore_rerank_query(
+            user_vector=user_vector,
+            user_items=user_item_snapshots,
+            active_personas=active_personas,
+        )
+        await asyncio.gather(
+            apply_neural_rerank(raw_movies, query=explore_rerank_query, user_vector=user_vector),
+            apply_neural_rerank(raw_tv, query=explore_rerank_query, user_vector=user_vector),
+        )
+
     def select_mixed(
         pool: List[Dict[str, Any]],
         target: int,
@@ -1553,6 +1567,8 @@ async def get_personalized_recommendations(
         item.pop("_best_persona_id", None)
         item.pop("_ml_score", None)
         item.pop("_rrf_score", None)
+        item.pop("_rerank_score", None)
+        item.pop("_rerank_delta", None)
         item.pop("_channels", None)
         item.pop("cast", None)
         item.pop("crew", None)
@@ -2369,6 +2385,21 @@ async def get_recent_vibe_recommendations(
         c["match_tags"] = tags[:3]
         scored_vibe.append(c)
 
+    # 6.5. Segundo Estágio: Cross-Encoder Reranking focado no humor recente (últimos 30 dias)
+    if scored_vibe and settings.RERANK_ENABLED:
+        from app.recommendation.reranker import apply_neural_rerank, build_recent_vibe_rerank_query
+        vibe_rerank_query = build_recent_vibe_rerank_query(
+            vibe_vector=vibe_vector,
+            recent_items=recent_item_snapshots,
+        )
+        await apply_neural_rerank(
+            scored_vibe,
+            query=vibe_rerank_query,
+            user_vector=vibe_vector,
+            top_affinity=20,
+            top_challengers=10,
+        )
+
     # 7. Filtra prioritariamente pelo range [MIN_COMPATIBILITY_SCORE, 100%] e aplica Fast Greedy DPP
     in_range_vibe = [c for c in scored_vibe if float(c.get("match_score") or 0.0) >= MIN_COMPATIBILITY_SCORE]
     vibe_pool = in_range_vibe if len(in_range_vibe) >= top_k else scored_vibe
@@ -2387,6 +2418,8 @@ async def get_recent_vibe_recommendations(
         it.pop("_best_persona_id", None)
         it.pop("_ml_score", None)
         it.pop("_rrf_score", None)
+        it.pop("_rerank_score", None)
+        it.pop("_rerank_delta", None)
         it.pop("cast", None)
         it.pop("crew", None)
         it.pop("softcore", None)

@@ -8,6 +8,7 @@ from sqlalchemy.future import select
 from sqlalchemy import or_, and_
 from fastapi import HTTPException, status
 
+from app.core.config import settings
 from app.users.models import User
 from app.friends.models import Friendship
 from app.tracking.models import UserListItem
@@ -359,6 +360,11 @@ async def get_together_recommendations(
             "backdrop_path": c.get("backdrop_path"),
             "media_type": c.get("media_type", "movie"),
             "vote_average": c.get("vote_average", 0.0),
+            "vote_count": c.get("vote_count", 0),
+            "original_language": c.get("original_language", ""),
+            "genres": c.get("genres", []),
+            "keywords_list": c.get("keywords_list", []),
+            "crew": c.get("crew", []),
             "overview": c.get("overview", ""),
             "release_date": c.get("release_date") or c.get("first_air_date"),
             "match_score": combined_score,
@@ -382,12 +388,32 @@ async def get_together_recommendations(
 
     other_items = [it for it in scored_items if not it.get("in_both_watchlists")]
 
+    # 7.5. Segundo Estágio: Cross-Encoder Reranking de interseção criativa para a dupla
+    if other_items and settings.RERANK_ENABLED:
+        from app.recommendation.reranker import apply_neural_rerank, build_together_rerank_query
+        duo_query = build_together_rerank_query(
+            user_a_name=user_a.name or "Pessoa A",
+            vector_a=vector_a,
+            personas_a=user_a.taste_clusters,
+            user_b_name=user_b.name or "Pessoa B",
+            vector_b=vector_b,
+            personas_b=user_b.taste_clusters,
+        )
+        await apply_neural_rerank(
+            other_items,
+            query=duo_query,
+            user_vector=synth_vector,
+            top_affinity=26,
+            top_challengers=12,
+        )
+
     dpp_target = max(0, limit - len(must_include))
     dpp_selected = apply_fast_dpp_reranking(other_items, top_k=dpp_target, lambda_param=0.65) if (dpp_target > 0 and other_items) else []
 
     final_items = must_include + dpp_selected
 
     for it in final_items:
+        it.pop("keywords_list", None)
         sanitize_recommendation_item(it)
 
     return {

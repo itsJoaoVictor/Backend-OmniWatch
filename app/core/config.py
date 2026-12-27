@@ -38,6 +38,14 @@ class Settings:
     OPENAI_MODEL_Embedding: str = os.getenv("OPENAI_MODEL_Embedding", "qwen/qwen3-embedding-8b")
     EMBEDDING_DIM: int = int(os.getenv("EMBEDDING_DIM", "4096"))
 
+    # 2º Estágio: Cross-Encoder Reranking via OpenRouter (/api/v1/rerank)
+    RERANK_ENABLED: bool = os.getenv("RERANK_ENABLED", "True").lower() in ("true", "1", "t")
+    OPENAI_MODEL_RERANK: str = os.getenv("OPENAI_MODEL_RERANK", "mongodb/rerank-3-lite")
+    OPENAI_FALLBACK_RERANK_MODELS: str = os.getenv(
+        "OPENAI_FALLBACK_RERANK_MODELS",
+        "mongodb/rerank-3-lite,cohere/rerank-5-fast",
+    )
+
     @property
     def llm_models(self) -> list[str]:
         """Retorna a cadeia ordenada e sem duplicatas de modelos LLM para fallback nativo no OpenRouter."""
@@ -46,6 +54,19 @@ class Settings:
         if primary:
             ordered.append(primary)
         for raw in (self.OPENAI_FALLBACK_MODELS or "").split(","):
+            candidate = raw.strip()
+            if candidate and candidate not in ordered:
+                ordered.append(candidate)
+        return ordered
+
+    @property
+    def rerank_models(self) -> list[str]:
+        """Retorna a cadeia ordenada e sem duplicatas de modelos Cross-Encoder para /rerank."""
+        ordered: list[str] = []
+        primary = (self.OPENAI_MODEL_RERANK or "").strip()
+        if primary:
+            ordered.append(primary)
+        for raw in (self.OPENAI_FALLBACK_RERANK_MODELS or "").split(","):
             candidate = raw.strip()
             if candidate and candidate not in ordered:
                 ordered.append(candidate)

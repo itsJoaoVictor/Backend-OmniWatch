@@ -37,6 +37,7 @@ _user_debounce_tasks: Dict[str, asyncio.Task] = {}
 
 DEFAULT_COOLDOWN_SECONDS = 1200  # 20 minutos de cooldown padrão
 MAX_STALE_SECONDS = 86400        # 24 horas para expiração natural
+CURRENT_RECS_ALGO_VERSION = 7    # v7: Cross-Encoder Rerank (mongodb/rerank-3-lite) + DeepSeek V4.1 Flash 1214
 
 # Limites alvo e mínimos de exibição por seção do Explorar (evita queda abaixo do mínimo ao adicionar/dispensar)
 EXPLORE_TARGET_PER_TYPE = 25     # Alvo por formato (25 filmes + 25 séries = 50)
@@ -62,6 +63,8 @@ def sanitize_recommendation_item(item: Any) -> Any:
     item.pop("_best_persona_id", None)
     item.pop("_ml_score", None)
     item.pop("_rrf_score", None)
+    item.pop("_rerank_score", None)
+    item.pop("_rerank_delta", None)
     item.pop("_channels", None)
     item.pop("cast", None)
     item.pop("crew", None)
@@ -651,7 +654,7 @@ async def compute_and_save_user_recommendations(
                     reverse=True,
                 )
                 new_impressions = dict(sorted_imps[:200])
-            new_impressions["_algo_version"] = 6
+            new_impressions["_algo_version"] = CURRENT_RECS_ALGO_VERSION
 
             # Verifica elegibilidade real de Vibe Recente (completed/watching <= 30 dias)
             from app.recommendation.profile_manager import user_has_recent_vibe_activity
@@ -804,7 +807,7 @@ async def run_recommendations_daily_sync_loop(interval_hours: int = 24):
                         if rec is None or rec.is_stale or not rec.explore_items:
                             user_ids.append(uid)
                             continue
-                        if (rec.impressions or {}).get("_algo_version") != 6:
+                        if (rec.impressions or {}).get("_algo_version") != CURRENT_RECS_ALGO_VERSION:
                             user_ids.append(uid)
                             needs_profile_rebuild.add(uid)
                             continue
@@ -1972,8 +1975,14 @@ async def refresh_explore_media_batch(
 
     if record is not None:
         if len(current_impressions) > 250:
-            sorted_imps = sorted(current_impressions.items(), key=lambda x: x[1], reverse=True)
+            saved_algo_ver = current_impressions.get("_algo_version", CURRENT_RECS_ALGO_VERSION)
+            sorted_imps = sorted(
+                ((k, v) for k, v in current_impressions.items() if k != "_algo_version" and isinstance(v, (int, float))),
+                key=lambda x: x[1],
+                reverse=True,
+            )
             current_impressions = dict(sorted_imps[:200])
+            current_impressions["_algo_version"] = saved_algo_ver
 
         merged_explore = selected + other_type_items if media_type == "movie" else other_type_items + selected
         record.explore_items = merged_explore
