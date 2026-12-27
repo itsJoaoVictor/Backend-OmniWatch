@@ -31,6 +31,51 @@ def calculate_time_decay(action_date: Optional[datetime], half_life_days: float 
     return float(math.exp(-decay_lambda * delta_days))
 
 
+def apply_bayesian_satisfaction_blend(
+    scaled_vector: Dict[str, float],
+    rating_stats: Dict[str, Tuple[float, int]],
+    global_mean: float = 3.5,
+    m0: float = 3.0,
+    volume_weight: float = 0.55,
+    satisfaction_weight: float = 0.45,
+) -> Dict[str, float]:
+    """
+    Combina volume sublinear com Média Bayesiana de Satisfação nos grupos `genre_*` e `keyword_*`:
+      A_u(f) = 0.55 * (s_f / max_g s_g) + 0.45 * (bayes_r(f) / 5.0)
+    reescalado para o teto positivo do próprio grupo. Evita que gêneros de alto volume
+    com nota mediana sufoquem gêneros emergentes com avaliações 4.5–5.0★.
+    Atributos negativos (dealbreakers) e demais prefixos não são alterados.
+    """
+    if not scaled_vector or not rating_stats:
+        return dict(scaled_vector)
+
+    prior_mean = float(global_mean) if (global_mean and global_mean > 0) else 3.5
+    result = dict(scaled_vector)
+
+    for prefix in ("genre_", "keyword_"):
+        pos_keys = [k for k, v in result.items() if k.startswith(prefix) and v > 0]
+        if not pos_keys:
+            continue
+        group_max = max(result[k] for k in pos_keys)
+        if group_max <= 0:
+            continue
+
+        for k in pos_keys:
+            stats = rating_stats.get(k)
+            if not stats:
+                continue
+            r_sum, r_cnt = stats
+            if r_cnt <= 0:
+                continue
+            vol_norm = result[k] / group_max
+            bayes_r = (float(r_sum) + m0 * prior_mean) / (float(r_cnt) + m0)
+            sat_norm = max(0.0, min(1.0, bayes_r / 5.0))
+            blended_norm = (volume_weight * vol_norm) + (satisfaction_weight * sat_norm)
+            result[k] = round(blended_norm * group_max, 4)
+
+    return result
+
+
 def calculate_rating_scale(
     rating: Optional[float],
     status: Optional[str] = None,
@@ -122,6 +167,9 @@ async def rebuild_user_profile(db: AsyncSession, user_id: str) -> Optional[User]
         return user
 
     raw_scores: Dict[str, float] = {}
+    feat_rating_stats: Dict[str, Tuple[float, int]] = {}
+    global_rating_sum: float = 0.0
+    global_rating_cnt: int = 0
     pos_emb_sum: Optional[np.ndarray] = None
     pos_weight_total: float = 0.0
     neg_emb_sum: Optional[np.ndarray] = None
@@ -156,6 +204,17 @@ async def rebuild_user_profile(db: AsyncSession, user_id: str) -> Optional[User]
         m_vec = build_sparse_vector(media)
         for k, v in m_vec.items():
             raw_scores[k] = raw_scores.get(k, 0.0) + (v * item_scale)
+
+        # Estatísticas de satisfação explícita para Taxa Bayesiana em gêneros e temas
+        item_rating = getattr(item, "rating", None)
+        if item_rating is not None and float(item_rating) > 0:
+            r_val = float(item_rating)
+            global_rating_sum += r_val
+            global_rating_cnt += 1
+            for k in m_vec:
+                if k.startswith("genre_") or k.startswith("keyword_"):
+                    prev_sum, prev_cnt = feat_rating_stats.get(k, (0.0, 0))
+                    feat_rating_stats[k] = (prev_sum + r_val, prev_cnt + 1)
 
         # Acumulação Densa via Rocchio
         if media.embedding:
@@ -215,12 +274,23 @@ async def rebuild_user_profile(db: AsyncSession, user_id: str) -> Optional[User]
                         neg_emb_sum += d_weight * d_emb
                     neg_weight_total += d_weight
 
-    # Escala Sublinear e teto em Top 800 features
+    # Escala Sublinear + Taxa Bayesiana de Satisfação (gêneros e temas) e teto em Top 800 features
     scaled_vector: Dict[str, float] = {}
     for k, raw_v in raw_scores.items():
         s_v = sublinear_scale(raw_v)
         if abs(s_v) > 0.001:
             scaled_vector[k] = s_v
+
+    if global_rating_cnt > 0 and feat_rating_stats:
+        global_rating_mean = global_rating_sum / global_rating_cnt
+        scaled_vector = apply_bayesian_satisfaction_blend(
+            scaled_vector,
+            feat_rating_stats,
+            global_mean=global_rating_mean,
+            m0=3.0,
+            volume_weight=0.55,
+            satisfaction_weight=0.45,
+        )
 
     max_abs = max((abs(v) for v in scaled_vector.values()), default=1.0)
     if max_abs > 100.0:
