@@ -79,6 +79,7 @@ async def _load_vector_cache_if_needed(db: AsyncSession):
             Media.vote_average,
             Media.vote_count,
             Media.watch_providers_br,
+            Media.decision_metadata,
         ).where(Media.embedding.isnot(None))
 
         res = await db.execute(stmt)
@@ -91,7 +92,8 @@ async def _load_vector_cache_if_needed(db: AsyncSession):
         for r in rows:
             (
                 tmdb_id, mtype, title, poster, backdrop, genres, directors,
-                cast, keywords, lang, emb, rel_date, runtime, vote_avg, vote_cnt, br_prov
+                cast, keywords, lang, emb, rel_date, runtime, vote_avg, vote_cnt, br_prov,
+                dec_meta
             ) = r
             if not tmdb_id or not emb:
                 continue
@@ -126,6 +128,7 @@ async def _load_vector_cache_if_needed(db: AsyncSession):
                 "vote_count": int(vote_cnt or 0),
                 "watch_providers_br": br_prov or [],
                 "flatrate_providers_br": br_prov or [],
+                "decision_metadata": dec_meta,
                 "embedding": emb,
                 "semantic": True,
             }
@@ -183,7 +186,7 @@ async def search_semantic_candidates(
                 SELECT tmdb_id, media_type, title, poster_path, backdrop_path,
                        genres, directors, main_cast, keywords, original_language,
                        release_date, runtime, vote_average, vote_count, watch_providers_br,
-                       embedding,
+                       decision_metadata, embedding,
                        (1 - (embedding_vec <=> :query_vec::vector)) AS sim
                 FROM media
                 {where_clause}
@@ -225,6 +228,7 @@ async def search_semantic_candidates(
                     "vote_count": int(r.vote_count or 0),
                     "watch_providers_br": br_prov,
                     "flatrate_providers_br": br_prov,
+                    "decision_metadata": r.decision_metadata,
                     "embedding": r.embedding,
                     "semantic": True,
                     "semantic_score": round(float(r.sim) * 100.0, 2),

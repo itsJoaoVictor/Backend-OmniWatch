@@ -46,6 +46,27 @@ class Settings:
         "mongodb/rerank-3-lite,cohere/rerank-5-fast",
     )
 
+    # 3º Estágio: Classificação editorial via OpenRouter Decisions (/api/v1/decisions)
+    DECISIONS_ENABLED: bool = os.getenv("DECISIONS_ENABLED", "True").lower() in ("true", "1", "t")
+    OPENAI_MODEL_DECISION: str = os.getenv("OPENAI_MODEL_DECISION", "typesafe/jev-1.16")
+    OPENAI_FALLBACK_DECISION_MODELS: str = os.getenv(
+        "OPENAI_FALLBACK_DECISION_MODELS",
+        "typesafe/jev-1.16,liquid/d1.3,celeris/celeris-1.1-decision",
+    )
+
+    @property
+    def decision_models(self) -> list[str]:
+        """Retorna a cadeia ordenada e sem duplicatas de modelos para /decisions."""
+        ordered: list[str] = []
+        primary = (self.OPENAI_MODEL_DECISION or "").strip()
+        if primary:
+            ordered.append(primary)
+        for raw in (self.OPENAI_FALLBACK_DECISION_MODELS or "").split(","):
+            candidate = raw.strip()
+            if candidate and candidate not in ordered:
+                ordered.append(candidate)
+        return ordered
+
     @property
     def llm_models(self) -> list[str]:
         """Retorna a cadeia ordenada e sem duplicatas de modelos LLM para fallback nativo no OpenRouter."""

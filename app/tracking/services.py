@@ -1404,6 +1404,34 @@ async def _async_post_process_new_item(
         except Exception as e:
             logger.warning(f"Erro ao gerar embedding de mídia em background: {e}")
 
+    # 1.5. Classifica a mídia com OpenRouter Decisions em background
+    if media_id and media_data_for_emb:
+        try:
+            from app.core.config import settings
+            if settings.DECISIONS_ENABLED:
+                from app.recommendation.decision_classifier import (
+                    classify_media_with_decisions,
+                    resolve_editorial_classification,
+                )
+                dm = await classify_media_with_decisions(media_data_for_emb)
+                if dm:
+                    enriched_for_resolve = dict(media_data_for_emb)
+                    enriched_for_resolve["decision_metadata"] = dm
+                    editorial = resolve_editorial_classification(enriched_for_resolve)
+                    async with AsyncSessionLocal() as session:
+                        await session.execute(
+                            update(Media)
+                            .where(Media.id == uuid.UUID(media_id))
+                            .values(
+                                decision_metadata=dm,
+                                content_format=editorial["content_format"],
+                                content_tier=editorial["content_tier"],
+                            )
+                        )
+                        await session.commit()
+        except Exception as e:
+            logger.warning(f"Erro ao classificar mídia com Decisions em background: {e}")
+
     # 2. Atualiza perfil do usuário e clusters
     async with AsyncSessionLocal() as session:
         try:

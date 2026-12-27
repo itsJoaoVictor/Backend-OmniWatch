@@ -19,6 +19,10 @@ from app.recommendation.content_tier import (
     classify_content,
     is_tv_recap_compilation,
 )
+from app.recommendation.decision_classifier import (
+    resolve_editorial_classification,
+    evaluate_user_candidate_eligibility,
+)
 from app.recommendation.models import UserRecommendation, UserDismissedRecommendation
 from app.recommendation.orchestrator import (
     get_personalized_recommendations,
@@ -37,7 +41,7 @@ _user_debounce_tasks: Dict[str, asyncio.Task] = {}
 
 DEFAULT_COOLDOWN_SECONDS = 1200  # 20 minutos de cooldown padrão
 MAX_STALE_SECONDS = 86400        # 24 horas para expiração natural
-CURRENT_RECS_ALGO_VERSION = 7    # v7: Cross-Encoder Rerank (mongodb/rerank-3-lite) + DeepSeek V4.1 Flash 1214
+CURRENT_RECS_ALGO_VERSION = 8    # v8: OpenRouter Decisions (typesafe/jev-1.16) para Curtas, Recaps e Mood + Rerank + DeepSeek V4.1
 
 # Limites alvo e mínimos de exibição por seção do Explorar (evita queda abaixo do mínimo ao adicionar/dispensar)
 EXPLORE_TARGET_PER_TYPE = 25     # Alvo por formato (25 filmes + 25 séries = 50)
@@ -65,6 +69,9 @@ def sanitize_recommendation_item(item: Any) -> Any:
     item.pop("_rrf_score", None)
     item.pop("_rerank_score", None)
     item.pop("_rerank_delta", None)
+    item.pop("decision_metadata", None)
+    item.pop("_decision_delta", None)
+    item.pop("_decision_badge", None)
     item.pop("_channels", None)
     item.pop("cast", None)
     item.pop("crew", None)
@@ -1389,6 +1396,7 @@ async def build_enriched_dismissed_snapshots(
                     MediaModel.universe_key,
                     MediaModel.collection_tmdb_id,
                     MediaModel.embedding,
+                    MediaModel.decision_metadata,
                 ).where(MediaModel.tmdb_id.in_(tids))
             )
             for (
@@ -1403,8 +1411,9 @@ async def build_enriched_dismissed_snapshots(
                 muniv,
                 mcol,
                 memb,
+                m_dm,
             ) in res.all():
-                resolved_fmt, resolved_tier = (mfmt, mtier) if (mfmt and mtier) else classify_content(
+                resolved_info = resolve_editorial_classification(
                     {
                         "media_type": mtype or "movie",
                         "title": mtitle,
@@ -1413,8 +1422,17 @@ async def build_enriched_dismissed_snapshots(
                         "runtime": mruntime or 0,
                         "universe_key": muniv,
                         "collection_tmdb_id": mcol,
+                        "decision_metadata": m_dm,
                     }
                 )
+                if m_dm:
+                    resolved_fmt = resolved_info["content_format"]
+                    resolved_tier = resolved_info["content_tier"]
+                elif mfmt and mtier:
+                    resolved_fmt, resolved_tier = mfmt, mtier
+                else:
+                    resolved_fmt = resolved_info["content_format"]
+                    resolved_tier = resolved_info["content_tier"]
                 media_meta_map[(mtype or "movie", tid)] = {
                     "title": mtitle,
                     "keywords_list": mkws or [],
@@ -1425,6 +1443,7 @@ async def build_enriched_dismissed_snapshots(
                     "universe_key": muniv,
                     "collection_tmdb_id": mcol,
                     "embedding": memb,
+                    "decision_metadata": m_dm,
                 }
     except Exception:
         pass
@@ -1438,7 +1457,7 @@ async def build_enriched_dismissed_snapshots(
         if meta.get("content_tier") and meta.get("content_format"):
             c_fmt, c_tier = meta["content_format"], meta["content_tier"]
         else:
-            c_fmt, c_tier = classify_content(
+            r_info = resolve_editorial_classification(
                 {
                     "media_type": mtype,
                     "title": item_title,
@@ -1447,8 +1466,10 @@ async def build_enriched_dismissed_snapshots(
                     "runtime": meta.get("runtime", 0),
                     "universe_key": meta.get("universe_key"),
                     "collection_tmdb_id": meta.get("collection_tmdb_id"),
+                    "decision_metadata": meta.get("decision_metadata"),
                 }
             )
+            c_fmt, c_tier = r_info["content_format"], r_info["content_tier"]
         snapshots.append({
             "tmdb_id": tid,
             "media_type": mtype,
@@ -1462,6 +1483,7 @@ async def build_enriched_dismissed_snapshots(
             "source": "recs",
             "content_tier": c_tier,
             "content_format": c_fmt,
+            "decision_metadata": meta.get("decision_metadata"),
         })
 
     for mtype, tid, created_at in univ_ignored_rows:
@@ -1486,6 +1508,7 @@ async def build_enriched_dismissed_snapshots(
             "source": "universe",
             "content_tier": c_tier,
             "content_format": c_fmt,
+            "decision_metadata": meta.get("decision_metadata"),
         })
 
     return snapshots[:MAX_PENALTY_SNAPSHOTS]
@@ -1581,10 +1604,13 @@ class DismissPenaltyContext:
             if self.tier_aware and (is_fav or rating_val >= 3.5):
                 u_fmt = u_it.get("content_format")
                 u_tier = u_it.get("content_tier")
-                if not u_fmt or not u_tier:
+                u_dm = u_it.get("decision_metadata")
+                if u_dm or not u_fmt or not u_tier:
                     m_obj = u_it.get("media_obj")
-                    u_fmt, u_tier = classify_content(m_obj or u_it, self.seen_series_titles)
-                if u_tier == "satellite" and u_fmt:
+                    u_info = resolve_editorial_classification(m_obj or u_it, self.seen_series_titles)
+                    u_fmt = u_info["content_format"]
+                    u_tier = u_info["content_tier"]
+                if (u_tier == "satellite" or u_fmt == "prestige_short") and u_fmt:
                     positives_by_format[u_fmt] = positives_by_format.get(u_fmt, 0) + 1
 
         anchor_matrix: Optional[np.ndarray] = (
@@ -1614,6 +1640,7 @@ class DismissPenaltyContext:
                 item_runtime = item.get("runtime") or 0
                 item_univ = item.get("universe_key")
                 item_col = item.get("collection_tmdb_id")
+                item_dm = item.get("decision_metadata")
             else:
                 try:
                     item_emb = getattr(item, "embedding", None)
@@ -1629,6 +1656,7 @@ class DismissPenaltyContext:
                     item_runtime = getattr(item, "runtime", None) or 0
                     item_univ = getattr(item, "universe_key", None)
                     item_col = getattr(item, "collection_tmdb_id", None)
+                    item_dm = getattr(item, "decision_metadata", None)
                 except Exception:
                     continue
 
@@ -1643,6 +1671,7 @@ class DismissPenaltyContext:
                 "runtime": item_runtime,
                 "universe_key": item_univ,
                 "collection_tmdb_id": item_col,
+                "decision_metadata": item_dm,
             }
 
             if is_tv_recap_compilation(item_dict, self.seen_series_titles):
@@ -1651,8 +1680,14 @@ class DismissPenaltyContext:
             time_factor = _compute_time_factor(expires_at, created_at, self.now)
 
             if self.tier_aware:
-                if not item_tier or not item_fmt:
-                    item_fmt, item_tier = classify_content(item_dict, self.seen_series_titles)
+                if item_dm or not item_tier or not item_fmt:
+                    r_info = resolve_editorial_classification(item_dict, self.seen_series_titles)
+                    item_fmt = r_info["content_format"]
+                    item_tier = r_info["content_tier"]
+                if item_fmt == "prestige_short":
+                    if item_source == "recs":
+                        format_dismiss_tfs.setdefault("prestige_short", []).append(time_factor)
+                    continue
                 if item_tier == "satellite":
                     if item_source == "recs" and item_fmt:
                         format_dismiss_tfs.setdefault(item_fmt, []).append(time_factor)
@@ -1748,13 +1783,15 @@ class DismissPenaltyContext:
                     if sem_max > max_penalty:
                         max_penalty = sem_max
 
-        # 3. Aversão aprendida a formato satélite (somente candidatos do mesmo formato)
+        # 3. Aversão aprendida a formato satélite ou prestige_short (somente candidatos do mesmo formato, sem bleed)
         if self.tier_aware and self.format_penalty and candidate:
             cand_fmt = candidate.get("content_format")
             cand_tier = candidate.get("content_tier")
-            if not cand_fmt or not cand_tier:
-                cand_fmt, cand_tier = classify_content(candidate, self.seen_series_titles)
-            if cand_tier == "satellite" and cand_fmt in self.format_penalty:
+            if candidate.get("decision_metadata") or not cand_fmt or not cand_tier:
+                cand_info = resolve_editorial_classification(candidate, self.seen_series_titles)
+                cand_fmt = cand_info["content_format"]
+                cand_tier = cand_info["content_tier"]
+            if (cand_tier == "satellite" or cand_fmt == "prestige_short") and cand_fmt in self.format_penalty:
                 fmt_pen = self.format_penalty[cand_fmt]
                 if fmt_pen > max_penalty:
                     max_penalty = fmt_pen
@@ -1856,6 +1893,9 @@ async def refresh_explore_media_batch(
             "embedding": getattr(m, "embedding", None),
             "content_format": getattr(m, "content_format", None),
             "content_tier": getattr(m, "content_tier", None),
+            "decision_metadata": getattr(m, "decision_metadata", None),
+            "runtime": getattr(m, "runtime", 0),
+            "genres": getattr(m, "genres", []),
             "media_obj": m,
             "rating": getattr(it, "rating", None),
             "status": getattr(it, "status", None),
@@ -1908,7 +1948,13 @@ async def refresh_explore_media_batch(
 
     scored: List[Dict[str, Any]] = []
     for c in candidates:
-        if is_tv_recap_compilation(c, seen_series_titles):
+        should_allow, dec_delta, dec_badge = evaluate_user_candidate_eligibility(
+            c,
+            user_items=user_item_snapshots,
+            seen_series_titles=seen_series_titles,
+            dismissed_records=dismissed_snapshots,
+        )
+        if not should_allow:
             continue
         c_vec = build_candidate_vector(c)
         c["_candidate_vector"] = c_vec
@@ -1950,6 +1996,14 @@ async def refresh_explore_media_batch(
         imp_cnt = current_impressions.get(f"{media_type}:{c.get('id')}", 0)
         if imp_cnt >= 2:
             score = max(0.0, round(score - min(15.0, (imp_cnt - 1) * 3.0), 1))
+
+        if dec_delta:
+            score = max(0.0, min(98.5, round(score + dec_delta, 1)))
+        if dec_badge and dec_badge not in tags:
+            if len(tags) >= 3:
+                tags = [tags[0], dec_badge, tags[1]]
+            else:
+                tags.append(dec_badge)
 
         c["match_score"] = score
         c["match_tags"] = tags
@@ -2079,6 +2133,9 @@ async def replenish_explore_media_items(
                 "embedding": getattr(m, "embedding", None),
                 "content_format": getattr(m, "content_format", None),
                 "content_tier": getattr(m, "content_tier", None),
+                "decision_metadata": getattr(m, "decision_metadata", None),
+                "runtime": getattr(m, "runtime", 0),
+                "genres": getattr(m, "genres", []),
                 "media_obj": m,
                 "rating": getattr(it, "rating", None),
                 "status": getattr(it, "status", None),
@@ -2131,7 +2188,13 @@ async def replenish_explore_media_items(
             cid = c.get("id")
             if not cid or (media_type, int(cid)) in all_excluded:
                 continue
-            if is_tv_recap_compilation(c, seen_series_titles):
+            should_allow, dec_delta, dec_badge = evaluate_user_candidate_eligibility(
+                c,
+                user_items=user_item_snapshots,
+                seen_series_titles=seen_series_titles,
+                dismissed_records=dismissed_snapshots,
+            )
+            if not should_allow:
                 continue
 
             c_vec = build_candidate_vector(c)
@@ -2174,6 +2237,14 @@ async def replenish_explore_media_items(
             imp_cnt = current_impressions.get(f"{media_type}:{cid}", 0)
             if imp_cnt >= 2:
                 score = max(0.0, round(score - min(15.0, (imp_cnt - 1) * 3.0), 1))
+
+            if dec_delta:
+                score = max(0.0, min(98.5, round(score + dec_delta, 1)))
+            if dec_badge and dec_badge not in tags:
+                if len(tags) >= 3:
+                    tags = [tags[0], dec_badge, tags[1]]
+                else:
+                    tags.append(dec_badge)
 
             c["match_score"] = score
             c["match_tags"] = tags
@@ -2301,6 +2372,9 @@ async def _load_replenishment_context(
                 "embedding": getattr(m, "embedding", None),
                 "content_format": getattr(m, "content_format", None),
                 "content_tier": getattr(m, "content_tier", None),
+                "decision_metadata": getattr(m, "decision_metadata", None),
+                "runtime": getattr(m, "runtime", 0),
+                "genres": getattr(m, "genres", []),
                 "media_obj": m,
                 "rating": getattr(it, "rating", None),
                 "status": getattr(it, "status", None),
@@ -2322,6 +2396,7 @@ async def _load_replenishment_context(
             "seen_series_titles": seen_series_titles,
             "dismissed_keys": dismissed_keys,
             "user_item_snapshots": user_item_snapshots,
+            "dismissed_snapshots": dismissed_snapshots,
             "penalty_ctx": penalty_ctx,
         }
     except Exception as e:
@@ -2392,7 +2467,13 @@ async def replenish_recent_vibe_items(
             mtype = c.get("media_type", "movie")
             if not cid or (mtype, int(cid)) in all_excluded:
                 continue
-            if is_tv_recap_compilation(c, ctx["seen_series_titles"]):
+            should_allow, dec_delta, dec_badge = evaluate_user_candidate_eligibility(
+                c,
+                user_items=ctx["user_item_snapshots"],
+                seen_series_titles=ctx["seen_series_titles"],
+                dismissed_records=ctx.get("dismissed_snapshots"),
+            )
+            if not should_allow:
                 continue
 
             c_vec = build_candidate_vector(c)
@@ -2414,10 +2495,17 @@ async def replenish_recent_vibe_items(
                 pen = ctx["penalty_ctx"].score_penalty(cand_emb, candidate=c)
                 if pen > 0:
                     score = max(0.0, round(score - pen, 1))
+            if dec_delta:
+                score = max(0.0, min(98.5, round(score + dec_delta, 1)))
 
             tags = list(omni["match_tags"] or [])
             if "✨ Na Sua Vibe" not in tags:
                 tags.insert(0, "✨ Na Sua Vibe")
+            if dec_badge and dec_badge not in tags:
+                if len(tags) >= 3:
+                    tags = [tags[0], dec_badge, tags[1]]
+                else:
+                    tags.append(dec_badge)
 
             c["match_score"] = score
             c["match_tags"] = tags[:3]
@@ -2504,7 +2592,13 @@ async def replenish_persona_items(
             mtype = c.get("media_type", "movie")
             if not cid or (mtype, int(cid)) in all_excluded:
                 continue
-            if is_tv_recap_compilation(c, ctx["seen_series_titles"]):
+            should_allow, dec_delta, dec_badge = evaluate_user_candidate_eligibility(
+                c,
+                user_items=ctx["user_item_snapshots"],
+                seen_series_titles=ctx["seen_series_titles"],
+                dismissed_records=ctx.get("dismissed_snapshots"),
+            )
+            if not should_allow:
                 continue
 
             if target_genres:
@@ -2533,9 +2627,17 @@ async def replenish_persona_items(
                 pen = ctx["penalty_ctx"].score_penalty(cand_emb, candidate=c)
                 if pen > 0:
                     score = max(0.0, round(score - pen, 1))
+            if dec_delta:
+                score = max(0.0, min(98.5, round(score + dec_delta, 1)))
+            p_tags = list(omni["match_tags"] or [])
+            if dec_badge and dec_badge not in p_tags:
+                if len(p_tags) >= 3:
+                    p_tags = [p_tags[0], dec_badge, p_tags[1]]
+                else:
+                    p_tags.append(dec_badge)
 
             c["match_score"] = score
-            c["match_tags"] = omni["match_tags"]
+            c["match_tags"] = p_tags[:3]
             c["is_preliminary"] = omni.get("is_preliminary", False)
             scored.append(c)
 
@@ -2612,7 +2714,13 @@ async def replenish_upcoming_media_items(
             rel_date = str(c.get("release_date") or c.get("first_air_date") or "").strip()
             if not rel_date or rel_date < today_str:
                 continue
-            if is_tv_recap_compilation(c, ctx["seen_series_titles"]):
+            should_allow, dec_delta, dec_badge = evaluate_user_candidate_eligibility(
+                c,
+                user_items=ctx["user_item_snapshots"],
+                seen_series_titles=ctx["seen_series_titles"],
+                dismissed_records=ctx.get("dismissed_snapshots"),
+            )
+            if not should_allow:
                 continue
 
             c_vec = build_candidate_vector(c)
@@ -2634,9 +2742,17 @@ async def replenish_upcoming_media_items(
                 pen = ctx["penalty_ctx"].score_penalty(cand_emb, candidate=c)
                 if pen > 0:
                     score = max(0.0, round(score - pen, 1))
+            if dec_delta:
+                score = max(0.0, min(98.5, round(score + dec_delta, 1)))
+            u_tags = list(omni["match_tags"] or [])
+            if dec_badge and dec_badge not in u_tags:
+                if len(u_tags) >= 3:
+                    u_tags = [u_tags[0], dec_badge, u_tags[1]]
+                else:
+                    u_tags.append(dec_badge)
 
             c["match_score"] = score
-            c["match_tags"] = omni["match_tags"]
+            c["match_tags"] = u_tags[:3]
             c["is_preliminary"] = omni.get("is_preliminary", False)
             scored.append(c)
 

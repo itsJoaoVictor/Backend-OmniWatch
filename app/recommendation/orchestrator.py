@@ -505,6 +505,12 @@ async def enrich_candidates_with_details(
                 candidate["vote_average"] = getattr(details, "vote_average", 0.0) or candidate.get("vote_average") or 0.0
                 candidate["vote_count"] = getattr(details, "vote_count", 0) or candidate.get("vote_count") or 0
                 candidate["release_date"] = getattr(details, "release_date", "") or candidate.get("release_date") or candidate.get("first_air_date") or ""
+                candidate["runtime"] = (
+                    getattr(details, "runtime", 0)
+                    or (getattr(details, "episode_run_time", [0])[0] if getattr(details, "episode_run_time", None) else 0)
+                    or candidate.get("runtime")
+                    or 0
+                )
                 candidate["cast"] = [c.name for c in details.credits.cast[:10]] if details.credits and details.credits.cast else []
                 candidate["crew"] = [c.name for c in details.credits.crew if getattr(c, "job", "") in ("Director", "Creator")] if details.credits and details.credits.crew else []
                 candidate["keywords_list"] = details.keywords if hasattr(details, "keywords") else []
@@ -548,6 +554,12 @@ async def enrich_candidates_with_details(
                 air_date = getattr(details, "first_air_date", "") or candidate.get("first_air_date") or candidate.get("release_date") or ""
                 candidate["first_air_date"] = air_date
                 candidate["release_date"] = air_date
+                candidate["runtime"] = (
+                    getattr(details, "runtime", 0)
+                    or (getattr(details, "episode_run_time", [0])[0] if getattr(details, "episode_run_time", None) else 0)
+                    or candidate.get("runtime")
+                    or 0
+                )
                 candidate["cast"] = [c.name for c in details.credits.cast[:10]] if details.credits and details.credits.cast else []
                 candidate["crew"] = [c.name for c in details.credits.crew if getattr(c, "job", "") in ("Director", "Creator")] if details.credits and details.credits.crew else []
                 candidate["keywords_list"] = details.keywords if hasattr(details, "keywords") else []
@@ -612,11 +624,35 @@ async def enrich_candidates_with_details(
                             g if isinstance(g, dict) else {"id": 0, "name": str(g)}
                             for g in c.get("genres", [])
                         ]
+                    if getattr(row_m, "decision_metadata", None) and not c.get("decision_metadata"):
+                        c["decision_metadata"] = row_m.decision_metadata
+                    if getattr(row_m, "runtime", None) and not c.get("runtime"):
+                        c["runtime"] = row_m.runtime
                 if m_key in existing_embs:
                     c["embedding"] = existing_embs[m_key]
                 elif not c.get("embedding"):
                     cands_to_embed.append(c)
                     texts_to_embed.append(build_text_for_embedding(c))
+
+            enriched_list = list(enriched)
+            decision_results: Dict[int, Dict[str, Any]] = {}
+            if settings.DECISIONS_ENABLED:
+                try:
+                    from app.recommendation.decision_classifier import (
+                        classify_media_batch_with_decisions,
+                        resolve_editorial_classification,
+                    )
+                    decision_results = await classify_media_batch_with_decisions(
+                        enriched_list,
+                        max_items=20,
+                        concurrency=6,
+                        prioritize_ambiguous=True,
+                    )
+                    for idx, dm in decision_results.items():
+                        enriched_list[idx]["decision_metadata"] = dm
+                except Exception as dec_err:
+                    decision_results = {}
+                    pass
 
             if texts_to_embed:
                 batch_embeddings = await generate_embeddings_batch(texts_to_embed)
@@ -630,6 +666,8 @@ async def enrich_candidates_with_details(
                         if key in added_keys:
                             continue
                         added_keys.add(key)
+                        dm_val = cand_item.get("decision_metadata")
+                        editorial_info = resolve_editorial_classification(cand_item) if dm_val else None
                         existing_m = (await db.execute(
                             select(MediaModel).where(MediaModel.tmdb_id == cid, MediaModel.media_type == mtype)
                         )).scalars().first()
@@ -643,12 +681,22 @@ async def enrich_candidates_with_details(
                                 existing_m.vote_count = int(cand_item.get("vote_count") or 0)
                             if cand_item.get("watch_providers_br"):
                                 existing_m.watch_providers_br = cand_item.get("watch_providers_br")
+                            if cand_item.get("runtime") and not existing_m.runtime:
+                                existing_m.runtime = int(cand_item.get("runtime") or 0)
+                            if dm_val and editorial_info:
+                                existing_m.decision_metadata = dm_val
+                                existing_m.content_format = editorial_info["content_format"]
+                                existing_m.content_tier = editorial_info["content_tier"]
                         else:
                             by_tmdb = (await db.execute(
                                 select(MediaModel).where(MediaModel.tmdb_id == cid)
                             )).scalars().first()
                             if by_tmdb:
                                 by_tmdb.embedding = emb
+                                if dm_val and editorial_info:
+                                    by_tmdb.decision_metadata = dm_val
+                                    by_tmdb.content_format = editorial_info["content_format"]
+                                    by_tmdb.content_tier = editorial_info["content_tier"]
                             else:
                                 new_m = MediaModel(
                                     tmdb_id=cid,
@@ -664,14 +712,35 @@ async def enrich_candidates_with_details(
                                     directors=cand_item.get("crew", []),
                                     main_cast=cand_item.get("cast", []),
                                     keywords=cand_item.get("keywords_list", []),
+                                    runtime=int(cand_item.get("runtime") or 0),
                                     popularity=float(cand_item.get("popularity", 0.0) or 0.0),
                                     vote_average=float(cand_item.get("vote_average", 0.0) or 0.0),
                                     vote_count=int(cand_item.get("vote_count", 0) or 0),
                                     belongs_to_collection=cand_item.get("belongs_to_collection"),
                                     watch_providers_br=cand_item.get("flatrate_providers_br") or cand_item.get("watch_providers_br", []),
-                                    embedding=emb
+                                    embedding=emb,
+                                    decision_metadata=dm_val,
+                                    content_format=editorial_info["content_format"] if editorial_info else None,
+                                    content_tier=editorial_info["content_tier"] if editorial_info else None,
                                 )
                                 db.add(new_m)
+
+            if decision_results:
+                for idx, dm in decision_results.items():
+                    cand_item = enriched_list[idx]
+                    cid = cand_item.get("id")
+                    mtype = cand_item.get("media_type", "movie")
+                    if not cid:
+                        continue
+                    editorial_info = resolve_editorial_classification(cand_item)
+                    row_m = existing_media_map.get((mtype, cid))
+                    if row_m is not None:
+                        row_m.decision_metadata = dm
+                        row_m.content_format = editorial_info["content_format"]
+                        row_m.content_tier = editorial_info["content_tier"]
+                        if cand_item.get("runtime") and not row_m.runtime:
+                            row_m.runtime = int(cand_item.get("runtime") or 0)
+            if texts_to_embed or decision_results:
                 await db.commit()
         except Exception as e:
             try:
@@ -926,6 +995,10 @@ from app.recommendation.content_tier import (
     is_tv_recap_compilation,
     classify_content,
 )
+from app.recommendation.decision_classifier import (
+    evaluate_user_candidate_eligibility,
+    compute_mood_alignment_bonus,
+)
 
 
 def _franchise_key(c: Dict[str, Any]) -> Optional[str]:
@@ -1117,6 +1190,9 @@ async def get_personalized_recommendations(
                 "embedding": getattr(m, "embedding", None) if m else None,
                 "content_format": getattr(m, "content_format", None) if m else None,
                 "content_tier": getattr(m, "content_tier", None) if m else None,
+                "decision_metadata": getattr(m, "decision_metadata", None) if m else None,
+                "runtime": getattr(m, "runtime", 0) if m else 0,
+                "genres": getattr(m, "genres", []) if m else [],
                 "media_obj": m,
                 "rating": getattr(it, "rating", None),
                 "status": getattr(it, "status", None),
@@ -1277,7 +1353,7 @@ async def get_personalized_recommendations(
             media_records = await db.execute(
                 select(MediaModel.media_type, MediaModel.tmdb_id, MediaModel.embedding,
                        MediaModel.vote_average, MediaModel.vote_count, MediaModel.release_date,
-                       MediaModel.keywords).where(
+                       MediaModel.keywords, MediaModel.decision_metadata, MediaModel.runtime).where(
                     MediaModel.tmdb_id.in_(candidate_tmdb_ids)
                 )
             )
@@ -1295,6 +1371,10 @@ async def get_personalized_recommendations(
                         c["release_date"] = str(_r[5])
                     if not c.get("keywords_list") and _r[6]:
                         c["keywords_list"] = _r[6]
+                    if not c.get("decision_metadata") and _r[7]:
+                        c["decision_metadata"] = _r[7]
+                    if not c.get("runtime") and _r[8]:
+                        c["runtime"] = int(_r[8])
             for c in total_candidates:
                 m_key = (c.get("media_type", "movie"), c.get("id"))
                 if m_key in emb_map and not c.get("embedding"):
@@ -1314,8 +1394,16 @@ async def get_personalized_recommendations(
             continue
         if vc <= 0 and (not r_date or r_date[:4] >= today_str[:4]):
             continue
-        if is_tv_recap_compilation(c, seen_series_titles):
+        should_allow, decision_delta, decision_badge = evaluate_user_candidate_eligibility(
+            c,
+            user_items=user_item_snapshots,
+            seen_series_titles=seen_series_titles,
+            dismissed_records=dismissed_snapshots,
+        )
+        if not should_allow:
             continue
+        c["_decision_delta"] = decision_delta
+        c["_decision_badge"] = decision_badge
         released_candidates.append(c)
     total_candidates = released_candidates
 
@@ -1376,6 +1464,18 @@ async def get_personalized_recommendations(
             penalty = penalty_ctx.score_penalty(cand_emb, candidate=c)
             if penalty > 0:
                 final_score = max(0.0, round(final_score - penalty, 1))
+
+        # Aplica delta editorial (Curtas/Recaps) e bônus de assinatura de Mood via OpenRouter Decisions
+        decision_delta = float(c.get("_decision_delta") or 0.0)
+        mood_bonus = compute_mood_alignment_bonus(c, user_items=user_item_snapshots)
+        if decision_delta or mood_bonus:
+            final_score = max(0.0, min(98.5, round(final_score + decision_delta + mood_bonus, 1)))
+        decision_badge = c.get("_decision_badge")
+        if decision_badge and decision_badge not in top_tags:
+            if len(top_tags) >= 3:
+                top_tags = [top_tags[0], decision_badge, top_tags[1]]
+            else:
+                top_tags.append(decision_badge)
 
         # Anti-Fadiga de Carrossel (Impression Freshness - Sub-etapa 4.3 + Ideia 10)
         # Registra a penalidade de rotação sem distorcer a % real de compatibilidade exibida ao usuário
@@ -1569,6 +1669,9 @@ async def get_personalized_recommendations(
         item.pop("_rrf_score", None)
         item.pop("_rerank_score", None)
         item.pop("_rerank_delta", None)
+        item.pop("decision_metadata", None)
+        item.pop("_decision_delta", None)
+        item.pop("_decision_badge", None)
         item.pop("_channels", None)
         item.pop("cast", None)
         item.pop("crew", None)
@@ -1998,6 +2101,9 @@ async def get_upcoming_recommendations(
                 "embedding": getattr(m, "embedding", None) if m else None,
                 "content_format": getattr(m, "content_format", None) if m else None,
                 "content_tier": getattr(m, "content_tier", None) if m else None,
+                "decision_metadata": getattr(m, "decision_metadata", None) if m else None,
+                "runtime": getattr(m, "runtime", 0) if m else 0,
+                "genres": getattr(m, "genres", []) if m else [],
                 "media_obj": m,
                 "rating": getattr(it, "rating", None),
                 "status": getattr(it, "status", None),
@@ -2135,6 +2241,9 @@ async def get_upcoming_recommendations(
         item.pop("_best_persona_id", None)
         item.pop("_ml_score", None)
         item.pop("_rrf_score", None)
+        item.pop("decision_metadata", None)
+        item.pop("_decision_delta", None)
+        item.pop("_decision_badge", None)
         item.pop("cast", None)
         item.pop("crew", None)
         item.pop("softcore", None)
@@ -2236,6 +2345,9 @@ async def get_recent_vibe_recommendations(
                 "title": getattr(m, "title", None),
                 "media_type": getattr(m, "media_type", "movie") or "movie",
                 "embedding": getattr(m, "embedding", None),
+                "decision_metadata": getattr(m, "decision_metadata", None),
+                "runtime": getattr(m, "runtime", 0),
+                "genres": getattr(m, "genres", []),
                 "media_obj": m,
                 "rating": getattr(it, "rating", None),
                 "status": getattr(it, "status", None),
@@ -2331,6 +2443,9 @@ async def get_recent_vibe_recommendations(
             "embedding": getattr(m, "embedding", None),
             "content_format": getattr(m, "content_format", None),
             "content_tier": getattr(m, "content_tier", None),
+            "decision_metadata": getattr(m, "decision_metadata", None),
+            "runtime": getattr(m, "runtime", 0),
+            "genres": getattr(m, "genres", []),
             "media_obj": m,
             "rating": getattr(it, "rating", None),
             "status": getattr(it, "status", None),
@@ -2349,8 +2464,16 @@ async def get_recent_vibe_recommendations(
         ckey = (c.get("media_type", "movie"), c.get("id"))
         if not ckey[1] or ckey in excluded_keys or ckey in seen_after_enrich_vibe:
             continue
-        if is_tv_recap_compilation(c, seen_series_titles_vibe):
+        should_allow, decision_delta, decision_badge = evaluate_user_candidate_eligibility(
+            c,
+            user_items=all_vibe_user_snapshots,
+            seen_series_titles=seen_series_titles_vibe,
+            dismissed_records=dismissed_snapshots_vibe,
+        )
+        if not should_allow:
             continue
+        c["_decision_delta"] = decision_delta
+        c["_decision_badge"] = decision_badge
         seen_after_enrich_vibe.add(ckey)
 
         cand_vec = build_candidate_vector(c)
@@ -2374,9 +2497,19 @@ async def get_recent_vibe_recommendations(
             v_pen = vibe_penalty_ctx.score_penalty(cand_emb, candidate=c)
             if v_pen > 0:
                 score = max(0.0, round(score - v_pen, 1))
+        decision_delta = float(c.get("_decision_delta") or 0.0)
+        mood_bonus = compute_mood_alignment_bonus(c, user_items=all_vibe_user_snapshots)
+        if decision_delta or mood_bonus:
+            score = max(0.0, min(98.5, round(score + decision_delta + mood_bonus, 1)))
         tags = omni["match_tags"]
         if "✨ Na Sua Vibe" not in tags:
             tags.insert(0, "✨ Na Sua Vibe")
+        decision_badge = c.get("_decision_badge")
+        if decision_badge and decision_badge not in tags:
+            if len(tags) >= 3:
+                tags = [tags[0], decision_badge, tags[1]]
+            else:
+                tags.append(decision_badge)
 
         br_providers = c.get("flatrate_providers_br") or c.get("watch_providers_br", [])
         c["flatrate_providers_br"] = br_providers
@@ -2420,6 +2553,9 @@ async def get_recent_vibe_recommendations(
         it.pop("_rrf_score", None)
         it.pop("_rerank_score", None)
         it.pop("_rerank_delta", None)
+        it.pop("decision_metadata", None)
+        it.pop("_decision_delta", None)
+        it.pop("_decision_badge", None)
         it.pop("cast", None)
         it.pop("crew", None)
         it.pop("softcore", None)

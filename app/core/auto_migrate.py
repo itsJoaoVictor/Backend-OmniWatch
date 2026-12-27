@@ -647,6 +647,10 @@ async def run_auto_migrations():
                 ON media (content_tier);
             """))
             await session.execute(text("""
+                ALTER TABLE media
+                ADD COLUMN IF NOT EXISTS decision_metadata JSONB;
+            """))
+            await session.execute(text("""
                 ALTER TABLE universe_items
                 ADD COLUMN IF NOT EXISTS content_format VARCHAR;
             """))
