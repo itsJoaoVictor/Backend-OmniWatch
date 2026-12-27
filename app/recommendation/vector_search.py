@@ -80,6 +80,9 @@ async def _load_vector_cache_if_needed(db: AsyncSession):
             Media.vote_count,
             Media.watch_providers_br,
             Media.decision_metadata,
+            Media.belongs_to_collection,
+            Media.collection_tmdb_id,
+            Media.overview,
         ).where(Media.embedding.isnot(None))
 
         res = await db.execute(stmt)
@@ -93,7 +96,7 @@ async def _load_vector_cache_if_needed(db: AsyncSession):
             (
                 tmdb_id, mtype, title, poster, backdrop, genres, directors,
                 cast, keywords, lang, emb, rel_date, runtime, vote_avg, vote_cnt, br_prov,
-                dec_meta
+                dec_meta, belongs_to_col, col_tmdb_id, overview_txt
             ) = r
             if not tmdb_id or not emb:
                 continue
@@ -129,6 +132,9 @@ async def _load_vector_cache_if_needed(db: AsyncSession):
                 "watch_providers_br": br_prov or [],
                 "flatrate_providers_br": br_prov or [],
                 "decision_metadata": dec_meta,
+                "belongs_to_collection": belongs_to_col,
+                "collection_tmdb_id": col_tmdb_id,
+                "overview": overview_txt or "",
                 "embedding": emb,
                 "semantic": True,
             }

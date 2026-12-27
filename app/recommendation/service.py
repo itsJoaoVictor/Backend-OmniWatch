@@ -41,7 +41,7 @@ _user_debounce_tasks: Dict[str, asyncio.Task] = {}
 
 DEFAULT_COOLDOWN_SECONDS = 1200  # 20 minutos de cooldown padrão
 MAX_STALE_SECONDS = 86400        # 24 horas para expiração natural
-CURRENT_RECS_ALGO_VERSION = 9    # v9: Collection Gate progressivo, ordem DPP, isolamento cross-mídia, evolução automática de Personas e paridade /score/
+CURRENT_RECS_ALGO_VERSION = 10   # v10: vector_search com coleção/overview, fallback sequel no Collection Gate e original_title no redirect
 
 # Limites alvo e mínimos de exibição por seção do Explorar (evita queda abaixo do mínimo ao adicionar/dispensar)
 EXPLORE_TARGET_PER_TYPE = 25     # Alvo por formato (25 filmes + 25 séries = 50)

@@ -576,6 +576,10 @@ async def enrich_candidates_with_details(
                             pass
 
                 candidate["title"] = getattr(details, "title", None) or getattr(details, "name", "")
+                if getattr(details, "original_title", None):
+                    candidate["original_title"] = details.original_title
+                elif getattr(details, "original_name", None):
+                    candidate["original_title"] = details.original_name
                 candidate["overview"] = getattr(details, "overview", "")
                 candidate["poster_path"] = getattr(details, "poster_path", None)
                 candidate["backdrop_path"] = getattr(details, "backdrop_path", None)
@@ -623,6 +627,10 @@ async def enrich_candidates_with_details(
             else:
                 details = await fetch_tv_details(tmdb_id)
                 candidate["title"] = getattr(details, "title", None) or getattr(details, "name", "")
+                if getattr(details, "original_title", None):
+                    candidate["original_title"] = details.original_title
+                elif getattr(details, "original_name", None):
+                    candidate["original_title"] = details.original_name
                 candidate["overview"] = getattr(details, "overview", "")
                 candidate["poster_path"] = getattr(details, "poster_path", None)
                 candidate["backdrop_path"] = getattr(details, "backdrop_path", None)
@@ -1571,6 +1579,23 @@ async def get_personalized_recommendations(
                     if col
                     else c.get("collection_tmdb_id")
                 )
+                # Fallback: se veio do índice vetorial sem coleção, mas tem keyword "sequel", consulta TMDB
+                if not col_id:
+                    kws_lower = {
+                        (k.get("name") if isinstance(k, dict) else str(k)).strip().lower()
+                        for k in (c.get("keywords_list") or [])
+                    }
+                    if "sequel" in kws_lower:
+                        try:
+                            seq_details = await fetch_movie_details(int(c["id"]))
+                            seq_col = getattr(seq_details, "belongs_to_collection", None)
+                            if seq_col:
+                                col_id = seq_col.get("id") if isinstance(seq_col, dict) else getattr(seq_col, "id", None)
+                                c["belongs_to_collection"] = (
+                                    seq_col if isinstance(seq_col, dict) else {"id": col_id, "name": getattr(seq_col, "name", "")}
+                                )
+                        except Exception:
+                            pass
                 if col_id:
                     try:
                         col_id_int = int(col_id)
