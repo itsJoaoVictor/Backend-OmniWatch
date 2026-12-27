@@ -681,163 +681,163 @@ async def enrich_candidates_with_details(
     enriched = await asyncio.gather(*[enrich_one(c) for c in top_candidates])
 
     # === BATCH EMBEDDINGS OPENROUTER (Sub-etapa 2.2) ===
+    # Usa sessão dedicada (`write_db`) para que um eventual rollback NUNCA expire os objetos ORM da sessão chamadora (MissingGreenlet)
     if db:
         try:
-            cand_tmdb_ids = list({c["id"] for c in enriched if c.get("id")})
-            from app.media.models import Media as MediaModel
-            media_rows = (await db.execute(
-                select(MediaModel)
-                .where(MediaModel.tmdb_id.in_(cand_tmdb_ids))
-            )).scalars().all() if cand_tmdb_ids else []
-            existing_media_map = {
-                (row.media_type, row.tmdb_id): row
-                for row in media_rows
-                if row.media_type in ("movie", "tv")
-            }
-            existing_embs = {k: row.embedding for k, row in existing_media_map.items() if row.embedding is not None}
+            from app.core.database import AsyncSessionLocal
+            async with AsyncSessionLocal() as write_db:
+                cand_tmdb_ids = list({c["id"] for c in enriched if c.get("id")})
+                from app.media.models import Media as MediaModel
+                media_rows = (await write_db.execute(
+                    select(MediaModel)
+                    .where(MediaModel.tmdb_id.in_(cand_tmdb_ids))
+                )).scalars().all() if cand_tmdb_ids else []
+                existing_media_map = {
+                    (row.media_type, row.tmdb_id): row
+                    for row in media_rows
+                    if row.media_type in ("movie", "tv")
+                }
+                existing_embs = {k: row.embedding for k, row in existing_media_map.items() if row.embedding is not None}
 
-            cands_to_embed = []
-            texts_to_embed = []
-            for c in enriched:
-                safe_mtype = resolve_safe_media_type(c)
-                if not safe_mtype:
-                    # Sem media_type determinável, nunca reutiliza nem grava embedding para evitar corrupção cross-mídia
-                    continue
-                c["media_type"] = safe_mtype
-                m_key = (safe_mtype, c.get("id"))
-                # Sincroniza vote_average / vote_count / genres no Media local caso estivessem zerados
-                row_m = existing_media_map.get(m_key)
-                if row_m is not None:
-                    if c.get("vote_average") and not row_m.vote_average:
-                        row_m.vote_average = float(c.get("vote_average") or 0.0)
-                    if c.get("vote_count") and not row_m.vote_count:
-                        row_m.vote_count = int(c.get("vote_count") or 0)
-                    if c.get("genres") and not row_m.genres:
-                        row_m.genres = [
-                            g if isinstance(g, dict) else {"id": 0, "name": str(g)}
-                            for g in c.get("genres", [])
-                        ]
-                    if getattr(row_m, "decision_metadata", None) and not c.get("decision_metadata"):
-                        c["decision_metadata"] = row_m.decision_metadata
-                    if getattr(row_m, "runtime", None) and not c.get("runtime"):
-                        c["runtime"] = row_m.runtime
-                if m_key in existing_embs:
-                    c["embedding"] = existing_embs[m_key]
-                elif not c.get("embedding"):
-                    cands_to_embed.append(c)
-                    texts_to_embed.append(build_text_for_embedding(c))
-
-            enriched_list = list(enriched)
-            decision_results: Dict[int, Dict[str, Any]] = {}
-            if settings.DECISIONS_ENABLED:
-                try:
-                    from app.recommendation.decision_classifier import (
-                        classify_media_batch_with_decisions,
-                        resolve_editorial_classification,
-                    )
-                    decision_results = await classify_media_batch_with_decisions(
-                        enriched_list,
-                        max_items=20,
-                        concurrency=6,
-                        prioritize_ambiguous=True,
-                    )
-                    for idx, dm in decision_results.items():
-                        enriched_list[idx]["decision_metadata"] = dm
-                except Exception as dec_err:
-                    decision_results = {}
-                    pass
-
-            if texts_to_embed:
-                batch_embeddings = await generate_embeddings_batch(texts_to_embed)
-                added_keys = set()
-                for cand_item, emb in zip(cands_to_embed, batch_embeddings):
-                    if emb:
-                        cand_item["embedding"] = emb
-                        cid = cand_item["id"]
-                        mtype = resolve_safe_media_type(cand_item)
-                        if not mtype:
-                            continue
-                        key = (mtype, cid)
-                        if key in added_keys:
-                            continue
-                        added_keys.add(key)
-                        dm_val = cand_item.get("decision_metadata")
-                        editorial_info = resolve_editorial_classification(cand_item) if dm_val else None
-                        existing_m = existing_media_map.get(key)
-                        if existing_m:
-                            existing_m.embedding = emb
-                            if cand_item.get("overview") and not getattr(existing_m, "overview", None):
-                                existing_m.overview = cand_item.get("overview")
-                            if cand_item.get("popularity"):
-                                existing_m.popularity = float(cand_item.get("popularity") or 0.0)
-                            if cand_item.get("vote_average"):
-                                existing_m.vote_average = float(cand_item.get("vote_average") or 0.0)
-                            if cand_item.get("vote_count"):
-                                existing_m.vote_count = int(cand_item.get("vote_count") or 0)
-                            if cand_item.get("watch_providers_br"):
-                                existing_m.watch_providers_br = cand_item.get("watch_providers_br")
-                            if cand_item.get("runtime") and not existing_m.runtime:
-                                existing_m.runtime = int(cand_item.get("runtime") or 0)
-                            if dm_val and editorial_info:
-                                existing_m.decision_metadata = dm_val
-                                existing_m.content_format = editorial_info["content_format"]
-                                existing_m.content_tier = editorial_info["content_tier"]
-                        else:
-                            # Nunca faz fallback por tmdb_id sem media_type (evita sobrescrever Série com Filme e vice-versa)
-                            new_m = MediaModel(
-                                tmdb_id=cid,
-                                media_type=mtype,
-                                title=cand_item.get("title") or "Mídia",
-                                overview=cand_item.get("overview"),
-                                poster_path=cand_item.get("poster_path"),
-                                backdrop_path=cand_item.get("backdrop_path"),
-                                original_language=cand_item.get("original_language"),
-                                genres=[
-                                    g if isinstance(g, dict) else {"id": 0, "name": str(g)}
-                                    for g in cand_item.get("genres", [])
-                                ] if isinstance(cand_item.get("genres"), list) else [],
-                                directors=cand_item.get("crew", []),
-                                main_cast=cand_item.get("cast", []),
-                                keywords=cand_item.get("keywords_list", []),
-                                runtime=int(cand_item.get("runtime") or 0),
-                                popularity=float(cand_item.get("popularity", 0.0) or 0.0),
-                                vote_average=float(cand_item.get("vote_average", 0.0) or 0.0),
-                                vote_count=int(cand_item.get("vote_count", 0) or 0),
-                                belongs_to_collection=cand_item.get("belongs_to_collection"),
-                                watch_providers_br=cand_item.get("flatrate_providers_br") or cand_item.get("watch_providers_br", []),
-                                embedding=emb,
-                                decision_metadata=dm_val,
-                                content_format=editorial_info["content_format"] if editorial_info else None,
-                                content_tier=editorial_info["content_tier"] if editorial_info else None,
-                            )
-                            db.add(new_m)
-                            existing_media_map[key] = new_m
-
-            if decision_results:
-                for idx, dm in decision_results.items():
-                    cand_item = enriched_list[idx]
-                    cid = cand_item.get("id")
-                    mtype = cand_item.get("media_type", "movie")
-                    if not cid:
+                cands_to_embed = []
+                texts_to_embed = []
+                for c in enriched:
+                    safe_mtype = resolve_safe_media_type(c)
+                    if not safe_mtype:
+                        # Sem media_type determinável, nunca reutiliza nem grava embedding para evitar corrupção cross-mídia
                         continue
-                    editorial_info = resolve_editorial_classification(cand_item)
-                    row_m = existing_media_map.get((mtype, cid))
+                    c["media_type"] = safe_mtype
+                    m_key = (safe_mtype, c.get("id"))
+                    # Sincroniza vote_average / vote_count / genres no Media local caso estivessem zerados
+                    row_m = existing_media_map.get(m_key)
                     if row_m is not None:
-                        row_m.decision_metadata = dm
-                        row_m.content_format = editorial_info["content_format"]
-                        row_m.content_tier = editorial_info["content_tier"]
-                        if cand_item.get("runtime") and not row_m.runtime:
-                            row_m.runtime = int(cand_item.get("runtime") or 0)
-            if texts_to_embed or decision_results:
-                await db.commit()
+                        if c.get("vote_average") and not row_m.vote_average:
+                            row_m.vote_average = float(c.get("vote_average") or 0.0)
+                        if c.get("vote_count") and not row_m.vote_count:
+                            row_m.vote_count = int(c.get("vote_count") or 0)
+                        if c.get("genres") and not row_m.genres:
+                            row_m.genres = [
+                                g if isinstance(g, dict) else {"id": 0, "name": str(g)}
+                                for g in c.get("genres", [])
+                            ]
+                        if getattr(row_m, "decision_metadata", None) and not c.get("decision_metadata"):
+                            c["decision_metadata"] = row_m.decision_metadata
+                        if getattr(row_m, "runtime", None) and not c.get("runtime"):
+                            c["runtime"] = row_m.runtime
+                    if m_key in existing_embs:
+                        c["embedding"] = existing_embs[m_key]
+                    elif not c.get("embedding"):
+                        cands_to_embed.append(c)
+                        texts_to_embed.append(build_text_for_embedding(c))
+
+                enriched_list = list(enriched)
+                decision_results: Dict[int, Dict[str, Any]] = {}
+                if settings.DECISIONS_ENABLED:
+                    try:
+                        from app.recommendation.decision_classifier import (
+                            classify_media_batch_with_decisions,
+                            resolve_editorial_classification,
+                        )
+                        decision_results = await classify_media_batch_with_decisions(
+                            enriched_list,
+                            max_items=20,
+                            concurrency=6,
+                            prioritize_ambiguous=True,
+                        )
+                        for idx, dm in decision_results.items():
+                            enriched_list[idx]["decision_metadata"] = dm
+                    except Exception as dec_err:
+                        decision_results = {}
+                        pass
+
                 if texts_to_embed:
-                    from app.recommendation.vector_search import invalidate_vector_cache
-                    invalidate_vector_cache()
+                    batch_embeddings = await generate_embeddings_batch(texts_to_embed)
+                    added_keys = set()
+                    for cand_item, emb in zip(cands_to_embed, batch_embeddings):
+                        if emb:
+                            cand_item["embedding"] = emb
+                            cid = cand_item["id"]
+                            mtype = resolve_safe_media_type(cand_item)
+                            if not mtype:
+                                continue
+                            key = (mtype, cid)
+                            if key in added_keys:
+                                continue
+                            added_keys.add(key)
+                            dm_val = cand_item.get("decision_metadata")
+                            editorial_info = resolve_editorial_classification(cand_item) if dm_val else None
+                            existing_m = existing_media_map.get(key)
+                            if existing_m:
+                                existing_m.embedding = emb
+                                if cand_item.get("overview") and not getattr(existing_m, "overview", None):
+                                    existing_m.overview = cand_item.get("overview")
+                                if cand_item.get("popularity"):
+                                    existing_m.popularity = float(cand_item.get("popularity") or 0.0)
+                                if cand_item.get("vote_average"):
+                                    existing_m.vote_average = float(cand_item.get("vote_average") or 0.0)
+                                if cand_item.get("vote_count"):
+                                    existing_m.vote_count = int(cand_item.get("vote_count") or 0)
+                                if cand_item.get("watch_providers_br"):
+                                    existing_m.watch_providers_br = cand_item.get("watch_providers_br")
+                                if cand_item.get("runtime") and not existing_m.runtime:
+                                    existing_m.runtime = int(cand_item.get("runtime") or 0)
+                                if dm_val and editorial_info:
+                                    existing_m.decision_metadata = dm_val
+                                    existing_m.content_format = editorial_info["content_format"]
+                                    existing_m.content_tier = editorial_info["content_tier"]
+                            else:
+                                # Nunca faz fallback por tmdb_id sem media_type (evita sobrescrever Série com Filme e vice-versa)
+                                new_m = MediaModel(
+                                    tmdb_id=cid,
+                                    media_type=mtype,
+                                    title=cand_item.get("title") or "Mídia",
+                                    overview=cand_item.get("overview"),
+                                    poster_path=cand_item.get("poster_path"),
+                                    backdrop_path=cand_item.get("backdrop_path"),
+                                    original_language=cand_item.get("original_language"),
+                                    genres=[
+                                        g if isinstance(g, dict) else {"id": 0, "name": str(g)}
+                                        for g in cand_item.get("genres", [])
+                                    ] if isinstance(cand_item.get("genres"), list) else [],
+                                    directors=cand_item.get("crew", []),
+                                    main_cast=cand_item.get("cast", []),
+                                    keywords=cand_item.get("keywords_list", []),
+                                    runtime=int(cand_item.get("runtime") or 0),
+                                    popularity=float(cand_item.get("popularity", 0.0) or 0.0),
+                                    vote_average=float(cand_item.get("vote_average", 0.0) or 0.0),
+                                    vote_count=int(cand_item.get("vote_count", 0) or 0),
+                                    belongs_to_collection=cand_item.get("belongs_to_collection"),
+                                    watch_providers_br=cand_item.get("flatrate_providers_br") or cand_item.get("watch_providers_br", []),
+                                    embedding=emb,
+                                    decision_metadata=dm_val,
+                                    content_format=editorial_info["content_format"] if editorial_info else None,
+                                    content_tier=editorial_info["content_tier"] if editorial_info else None,
+                                )
+                                write_db.add(new_m)
+                                existing_media_map[key] = new_m
+
+                if decision_results:
+                    for idx, dm in decision_results.items():
+                        cand_item = enriched_list[idx]
+                        cid = cand_item.get("id")
+                        mtype = cand_item.get("media_type", "movie")
+                        if not cid:
+                            continue
+                        editorial_info = resolve_editorial_classification(cand_item)
+                        row_m = existing_media_map.get((mtype, cid))
+                        if row_m is not None:
+                            row_m.decision_metadata = dm
+                            row_m.content_format = editorial_info["content_format"]
+                            row_m.content_tier = editorial_info["content_tier"]
+                            if cand_item.get("runtime") and not row_m.runtime:
+                                row_m.runtime = int(cand_item.get("runtime") or 0)
+                if texts_to_embed or decision_results:
+                    await write_db.commit()
+                    if texts_to_embed:
+                        from app.recommendation.vector_search import invalidate_vector_cache
+                        invalidate_vector_cache()
         except Exception as e:
-            try:
-                await db.rollback()
-            except Exception:
-                pass
+            logger.warning(f"[ENRICH-DB] Falha ao persistir embeddings/decisions em lote (sessao chamadora preservada): {e}")
 
     return list(enriched)
 

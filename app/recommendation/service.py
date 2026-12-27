@@ -745,10 +745,11 @@ async def compute_and_save_user_recommendations(
             current_impressions = dict(record.impressions or {}) if record else {}
             shared_ctx: Dict[str, Any] = {}
 
-            # Evolução automática das Personas (HDBSCAN local + Smart Cache should_refresh_cluster_llm)
+            # Evolução automática das Personas em sessão dedicada (evita expirar objetos de `session` em caso de rollback)
             try:
                 from app.recommendation.cluster_manager import compute_user_taste_clusters
-                await compute_user_taste_clusters(session, user_id_str)
+                async with AsyncSessionLocal() as cluster_db:
+                    await compute_user_taste_clusters(cluster_db, user_id_str)
             except Exception as cluster_err:
                 logger.warning(f"[RECS-SERVICE] Erro ao evoluir personas para {user_id_str}: {cluster_err}")
 
