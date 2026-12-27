@@ -1,7 +1,10 @@
 import asyncio
 import httpx
+import logging
 import math
 import numpy as np
+
+logger = logging.getLogger(__name__)
 from typing import List, Dict, Any, Optional, Set, Tuple
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
@@ -1861,7 +1864,7 @@ async def get_personalized_recommendations(
             active_personas=active_personas,
             vote_average=float(c.get("vote_average") or 0.0),
             vote_count=int(c.get("vote_count") or 0),
-            user_item_count=len(user_list),
+            user_item_count=len(user_item_snapshots),
             candidate=c,
             user_items=user_item_snapshots,
         )
@@ -2713,7 +2716,7 @@ async def get_upcoming_recommendations(
             active_personas=active_personas,
             vote_average=float(c.get("vote_average") or 0.0),
             vote_count=int(c.get("vote_count") or 0),
-            user_item_count=len(user_list),
+            user_item_count=len(user_item_snapshots),
             candidate=c,
             user_items=user_item_snapshots,
         )

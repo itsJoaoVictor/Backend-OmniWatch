@@ -41,7 +41,7 @@ _user_debounce_tasks: Dict[str, asyncio.Task] = {}
 
 DEFAULT_COOLDOWN_SECONDS = 1200  # 20 minutos de cooldown padrão
 MAX_STALE_SECONDS = 86400        # 24 horas para expiração natural
-CURRENT_RECS_ALGO_VERSION = 15   # v15: Contextual Bandit Beta-Binomial por funil (_bandit_arms)
+CURRENT_RECS_ALGO_VERSION = 16   # v16: fix logger NameError e user_list UnboundLocalError + guarda de _algo_version em falha
 
 # Limites alvo e mínimos de exibição por seção do Explorar (evita queda abaixo do mínimo ao adicionar/dispensar)
 EXPLORE_TARGET_PER_TYPE = 25     # Alvo por formato (25 filmes + 25 séries = 50)
@@ -756,6 +756,7 @@ async def compute_and_save_user_recommendations(
             except Exception as cluster_err:
                 logger.warning(f"[RECS-SERVICE] Erro ao evoluir personas para {user_id_str}: {cluster_err}")
 
+            _had_section_error = False
             try:
                 explore_data = await get_personalized_recommendations(
                     session, user_id_str, top_k=50, impressions_map=current_impressions, shared_context=shared_ctx
@@ -763,6 +764,7 @@ async def compute_and_save_user_recommendations(
             except Exception as e:
                 logger.error(f"[RECS-SERVICE] Erro ao gerar explore_recommendations para {user_id_str}: {e}")
                 explore_data = prev_explore
+                _had_section_error = True
 
             _explore_keys = {(it.get("media_type", "movie"), it.get("id")) for it in (explore_data or []) if isinstance(it, dict)}
 
@@ -789,9 +791,17 @@ async def compute_and_save_user_recommendations(
             except Exception as e:
                 logger.error(f"[RECS-SERVICE] Erro ao gerar persona_recommendations para {user_id_str}: {e}")
                 personas_data = prev_personas
+                _had_section_error = True
 
             # Atualiza mapa de impressões com descanso temporário e retorno (Top 12, cooldown cíclico)
             new_impressions = update_impressions_with_cooldown(current_impressions, explore_data)
+            if _had_section_error:
+                # Nunca avança _algo_version quando Explore/Personas caíram em erro (permite cura no próximo boot)
+                prev_ver = (current_impressions or {}).get("_algo_version")
+                if prev_ver is not None:
+                    new_impressions["_algo_version"] = prev_ver
+                else:
+                    new_impressions.pop("_algo_version", None)
 
             # Verifica elegibilidade real de Vibe Recente (completed/watching <= 30 dias)
             from app.recommendation.profile_manager import user_has_recent_vibe_activity
