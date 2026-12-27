@@ -452,7 +452,13 @@ async def refine_user_clusters_llm_task(user_id: str):
                             c["tagline"] = meta["tagline"]
                         c["llm_enhanced"] = True
                         c["llm_generated_at"] = datetime.now(timezone.utc).isoformat()
-                        updated_personas[p_id] = (c["name"], c.get("emoji", "✨"), c.get("tagline", ""))
+                        updated_personas[p_id] = (
+                            c["name"],
+                            c.get("emoji", "✨"),
+                            c.get("tagline", ""),
+                            old_name,
+                            set(str(g).strip().lower() for g in (c.get("top_genres") or [])),
+                        )
                         if old_name:
                             old_name_map[old_name.lower()] = (c["name"], c.get("emoji", "✨"))
                     c.pop("needs_llm", None)
@@ -467,18 +473,29 @@ async def refine_user_clusters_llm_task(user_id: str):
                         rec_res = await db.execute(select(UserRecommendation).where(UserRecommendation.user_id == user_id))
                         rec_record = rec_res.scalars().first()
                         if rec_record:
-                            # 1. Atualizar personas_items
+                            # 1. Atualizar personas_items somente se ainda corresponder à mesma faceta (evita troca após renumeração HDBSCAN)
                             if rec_record.personas_items:
                                 new_personas_items = []
+                                mismatched_cluster_sync = False
                                 for p_item in rec_record.personas_items:
                                     pid = p_item.get("id")
                                     if pid in updated_personas:
-                                        p_item["name"] = updated_personas[pid][0]
-                                        p_item["emoji"] = updated_personas[pid][1]
-                                        p_item["tagline"] = updated_personas[pid][2]
+                                        n_name, n_emoji, n_tagline, p_old_name, p_genres = updated_personas[pid]
+                                        cur_name = (p_item.get("name") or "").strip().lower()
+                                        cur_genres = set(str(g).strip().lower() for g in (p_item.get("top_genres") or []))
+                                        name_matches = bool(p_old_name and cur_name == p_old_name.lower())
+                                        genres_overlap = bool(p_genres and cur_genres and (p_genres & cur_genres))
+                                        if name_matches or genres_overlap:
+                                            p_item["name"] = n_name
+                                            p_item["emoji"] = n_emoji
+                                            p_item["tagline"] = n_tagline
+                                        else:
+                                            mismatched_cluster_sync = True
                                     new_personas_items.append(p_item)
                                 rec_record.personas_items = new_personas_items
                                 flag_modified(rec_record, "personas_items")
+                                if mismatched_cluster_sync:
+                                    rec_record.is_stale = True
 
                             # 2. Atualizar tags em explore_items (correspondencia exata por nome antigo da persona)
                             if rec_record.explore_items and old_name_map:

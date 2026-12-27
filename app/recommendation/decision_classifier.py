@@ -572,6 +572,22 @@ def evaluate_user_candidate_eligibility(
         return (False, 0.0, None)
 
     if ef == "core":
+        # Mesmo se Decisions retornar 'core', títulos explicitamente rotulados como compilação/recap
+        # (ex.: "Chainsaw Man: A Compilação" com keywords 'compilation' + 'recap' em TV)
+        # devem passar pelo filtro adaptativo de recap.
+        title_l = title.lower()
+        kws_set = {
+            (str(k.get("name", "")) if isinstance(k, dict) else str(k)).strip().lower()
+            for k in (_get_field(candidate, "keywords_list") or _get_field(candidate, "keywords") or [])
+        }
+        explicit_comp_title = any(
+            tok in title_l for tok in ("a compilação", "compilação", ": compilation", "recap", "resumo")
+        )
+        both_comp_and_recap_kws = "compilation" in kws_set and "recap" in kws_set
+        if explicit_comp_title or both_comp_and_recap_kws:
+            ef = "pure_recap"
+
+    if ef == "core":
         # Mesmo se o TMDB tiver tag suja 'compilation', se Decisions classificar como 'core'
         # com confiança >= 0.70, o filme canônico (ex.: Mugen Train) é resgatado/permitido.
         is_standalone = info.get("is_standalone_entry")
