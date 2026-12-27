@@ -21,6 +21,7 @@ from app.recommendation.orchestrator import (
     get_personalized_recommendations,
     get_upcoming_recommendations,
     build_candidate_vector,
+    resolve_safe_media_type,
 )
 from app.recommendation.matcher import calculate_match_score, compute_omnimatch_score
 from app.recommendation.insight_service import generate_match_editorial_insight
@@ -41,7 +42,7 @@ from app.recommendation.service import (
     dismiss_recommendation,
     undismiss_recommendation_detailed,
     get_user_dismissed_records,
-    get_hidden_tmdb_ids,
+    get_hidden_media_keys,
     MAX_STALE_SECONDS,
     EXPLORE_TARGET_PER_TYPE,
     EXPLORE_MIN_PER_TYPE,
@@ -103,16 +104,37 @@ def _is_record_expired(record: Any, now: datetime) -> bool:
     elapsed = (now - record.last_generated_at).total_seconds()
     return elapsed > MAX_STALE_SECONDS or elapsed < -60
 
-async def _get_user_seen_tmdb_ids(db: AsyncSession, user_id: str) -> set:
+def _is_item_seen(
+    item: Any,
+    seen_keys: set,
+    fallback_type: Optional[str] = None,
+) -> bool:
+    """Verifica se um item já foi visto/dispensado usando chave composta (media_type, tmdb_id)."""
+    if not seen_keys or not isinstance(item, dict):
+        return False
+    raw_id = item.get("id") or item.get("tmdb_id")
+    if raw_id is None:
+        return False
+    try:
+        tid = int(raw_id)
+    except (TypeError, ValueError):
+        return False
+    mtype = resolve_safe_media_type(item) or fallback_type
+    if mtype in ("movie", "tv"):
+        return (mtype, tid) in seen_keys
+    return ("movie", tid) in seen_keys or ("tv", tid) in seen_keys
+
+
+async def _get_user_seen_media_keys(db: AsyncSession, user_id: str) -> set:
     user_key = str(user_id)
-    cached_val, is_stale = recommendations_seen_cache.get_with_status(user_key)
+    cache_key = f"{user_key}:seen_keys"
+    cached_val, is_stale = recommendations_seen_cache.get_with_status(cache_key)
     if not is_stale and cached_val is not None:
         return cached_val
 
     lock = _seen_ids_locks.setdefault(user_key, asyncio.Lock())
     async with lock:
-        # Double-check após adquirir o lock para evitar concorrência/thundering herd simultâneo
-        cached_val, is_stale = recommendations_seen_cache.get_with_status(user_key)
+        cached_val, is_stale = recommendations_seen_cache.get_with_status(cache_key)
         if not is_stale and cached_val is not None:
             return cached_val
 
@@ -122,20 +144,24 @@ async def _get_user_seen_tmdb_ids(db: AsyncSession, user_id: str) -> set:
             from app.media.models import Media
             from app.tracking.models import UserListItem
             from sqlalchemy.future import select
-            
+
             stmt = (
-                select(Media.tmdb_id)
+                select(Media.media_type, Media.tmdb_id)
                 .join(UserListItem, UserListItem.media_id == Media.id)
                 .where(UserListItem.user_id == target_uuid)
             )
             result = await db.execute(stmt)
-            seen = set(result.scalars().all())
-            dismissed = await get_hidden_tmdb_ids(db, user_id)
+            seen = {
+                (str(mt).strip().lower(), int(tid))
+                for mt, tid in result.all()
+                if mt in ("movie", "tv") and tid is not None
+            }
+            dismissed = await get_hidden_media_keys(db, user_id)
             all_seen = seen.union(dismissed)
-            recommendations_seen_cache.set(user_key, all_seen)
+            recommendations_seen_cache.set(cache_key, all_seen)
             return all_seen
         except Exception as e:
-            logger.warning(f"Erro ao obter seen_tmdb_ids para {user_id}: {e}")
+            logger.warning(f"Erro ao obter seen_media_keys para {user_id}: {e}")
             return set()
 
 @router.get("/explore", response_model=List[Any])
@@ -150,7 +176,7 @@ async def get_explore_recommendations(
 ):
     try:
         record = await get_user_recommendations_record(db, current_user_id)
-        seen_ids = await _get_user_seen_tmdb_ids(db, current_user_id)
+        seen_ids = await _get_user_seen_media_keys(db, current_user_id)
 
         # Cold start: se o registro não existe ou ainda não tem itens
         if not record or not record.explore_items:
@@ -176,9 +202,9 @@ async def get_explore_recommendations(
         if check_etag_match(request.headers.get("if-none-match"), etag):
             return Response(status_code=304, headers={"ETag": etag, "Cache-Control": RECS_CACHE_HEADER})
 
-        # Filtragem dinâmica defensiva: garante que nenhuma obra na lista do usuário seja exibida
+        # Filtragem dinâmica defensiva por chave composta (media_type, tmdb_id)
         if seen_ids and items:
-            items = [it for it in items if it.get("id") not in seen_ids and it.get("tmdb_id") not in seen_ids]
+            items = [it for it in items if not _is_item_seen(it, seen_ids)]
 
         if not persona_id and record is not None:
             items, still_below_min = await ensure_explore_minimum_items(
@@ -199,11 +225,11 @@ async def get_explore_recommendations(
             if target and target.get("recommendations"):
                 p_recs = target["recommendations"]
                 if seen_ids:
-                    p_recs = [it for it in p_recs if it.get("id") not in seen_ids and it.get("tmdb_id") not in seen_ids]
+                    p_recs = [it for it in p_recs if not _is_item_seen(it, seen_ids)]
                 return sanitize_recommendation_list(p_recs[:limit])
             raw = await get_personalized_recommendations(db, current_user_id, top_k=limit, persona_id=persona_id)
             if seen_ids:
-                raw = [it for it in raw if it.get("id") not in seen_ids and it.get("tmdb_id") not in seen_ids]
+                raw = [it for it in raw if not _is_item_seen(it, seen_ids)]
             return sanitize_recommendation_list(raw[:limit])
 
         return sanitize_recommendation_list(items[:limit])
@@ -225,7 +251,7 @@ async def get_recent_vibe_endpoint(
     """
     try:
         record = await get_user_recommendations_record(db, current_user_id)
-        seen_ids = await _get_user_seen_tmdb_ids(db, current_user_id)
+        seen_ids = await _get_user_seen_media_keys(db, current_user_id)
 
         from app.recommendation.profile_manager import user_has_recent_vibe_activity
         has_vibe_cached = bool(record and getattr(record, "recent_vibe_items", None))
@@ -270,7 +296,7 @@ async def get_user_personas(
 ):
     try:
         record = await get_user_recommendations_record(db, current_user_id)
-        seen_ids = await _get_user_seen_tmdb_ids(db, current_user_id)
+        seen_ids = await _get_user_seen_media_keys(db, current_user_id)
 
         if not record or not record.personas_items:
             res = await compute_and_save_user_recommendations(current_user_id, force=True)
@@ -301,7 +327,7 @@ async def get_user_personas(
             recs = p_copy.get("recommendations", [])
             if isinstance(recs, list):
                 if seen_ids:
-                    recs = [it for it in recs if it.get("id") not in seen_ids and it.get("tmdb_id") not in seen_ids]
+                    recs = [it for it in recs if not _is_item_seen(it, seen_ids)]
                 p_copy["recommendations"] = sanitize_recommendation_list(recs[:top_k])
             result.append(p_copy)
 
@@ -325,7 +351,7 @@ async def get_upcoming_recommendations_endpoint(
     """
     try:
         record = await get_user_recommendations_record(db, current_user_id)
-        seen_ids = await _get_user_seen_tmdb_ids(db, current_user_id)
+        seen_ids = await _get_user_seen_media_keys(db, current_user_id)
 
         up_raw = record.upcoming_items if (record and isinstance(record.upcoming_items, dict)) else {}
         has_upcoming_items = bool(up_raw.get("movies") or up_raw.get("tv") or up_raw.get("series"))
@@ -354,8 +380,8 @@ async def get_upcoming_recommendations_endpoint(
         movies = upcoming.get("movies") or []
         tv = upcoming.get("tv") or upcoming.get("series") or []
         if seen_ids:
-            movies = [it for it in movies if it.get("id") not in seen_ids and it.get("tmdb_id") not in seen_ids]
-            tv = [it for it in tv if it.get("id") not in seen_ids and it.get("tmdb_id") not in seen_ids]
+            movies = [it for it in movies if not _is_item_seen(it, seen_ids, fallback_type="movie")]
+            tv = [it for it in tv if not _is_item_seen(it, seen_ids, fallback_type="tv")]
 
         movies = [it for it in movies if str(it.get("release_date") or "").strip() >= today_str]
         tv = [it for it in tv if str(it.get("first_air_date") or it.get("release_date") or "").strip() >= today_str]
@@ -386,7 +412,7 @@ async def get_explore_feed(
     """
     try:
         record = await get_user_recommendations_record(db, current_user_id)
-        seen_ids = await _get_user_seen_tmdb_ids(db, current_user_id)
+        seen_ids = await _get_user_seen_media_keys(db, current_user_id)
 
         if not record or (not record.explore_items and not record.personas_items):
             res = await compute_and_save_user_recommendations(current_user_id, force=True)
@@ -440,18 +466,18 @@ async def get_explore_feed(
             return Response(status_code=304, headers={"ETag": etag, "Cache-Control": RECS_CACHE_HEADER})
 
         if seen_ids:
-            explore = [it for it in explore if it.get("id") not in seen_ids and it.get("tmdb_id") not in seen_ids]
-            recent_vibe = [it for it in recent_vibe if it.get("id") not in seen_ids and it.get("tmdb_id") not in seen_ids]
+            explore = [it for it in explore if not _is_item_seen(it, seen_ids)]
+            recent_vibe = [it for it in recent_vibe if not _is_item_seen(it, seen_ids)]
             new_personas = []
             for p in personas:
                 p_c = dict(p)
                 recs = p_c.get("recommendations", [])
-                p_c["recommendations"] = [it for it in recs if it.get("id") not in seen_ids and it.get("tmdb_id") not in seen_ids]
+                p_c["recommendations"] = [it for it in recs if not _is_item_seen(it, seen_ids)]
                 new_personas.append(p_c)
             personas = new_personas
 
-        up_movies = [it for it in (upcoming.get("movies") or []) if it.get("id") not in seen_ids and it.get("tmdb_id") not in seen_ids and str(it.get("release_date") or "").strip() >= today_str]
-        up_tv = [it for it in (upcoming.get("tv") or upcoming.get("series") or []) if it.get("id") not in seen_ids and it.get("tmdb_id") not in seen_ids and str(it.get("first_air_date") or it.get("release_date") or "").strip() >= today_str]
+        up_movies = [it for it in (upcoming.get("movies") or []) if not _is_item_seen(it, seen_ids, fallback_type="movie") and str(it.get("release_date") or "").strip() >= today_str]
+        up_tv = [it for it in (upcoming.get("tv") or upcoming.get("series") or []) if not _is_item_seen(it, seen_ids, fallback_type="tv") and str(it.get("first_air_date") or it.get("release_date") or "").strip() >= today_str]
 
         # Reposição síncrona rápida (< 25ms) se qualquer seção caiu abaixo do mínimo após filtragem de vistos
         explore_below_min = False

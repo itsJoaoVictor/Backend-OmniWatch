@@ -1401,6 +1401,8 @@ async def _async_post_process_new_item(
                         .values(embedding=emb)
                     )
                     await session.commit()
+                    from app.recommendation.vector_search import invalidate_vector_cache
+                    invalidate_vector_cache()
         except Exception as e:
             logger.warning(f"Erro ao gerar embedding de mídia em background: {e}")
 

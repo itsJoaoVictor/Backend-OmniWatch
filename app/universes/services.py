@@ -2424,6 +2424,12 @@ async def _background_enrich_universe_follow(user_id_str: str, media_ids: List[U
                         }
                         emb_text = build_text_for_embedding(dummy_dict)
                         media.embedding = await generate_embedding(emb_text)
+                        if media.embedding:
+                            try:
+                                from app.recommendation.vector_search import invalidate_vector_cache
+                                invalidate_vector_cache()
+                            except Exception:
+                                pass
 
                     # Poster local cache
                     if media.poster_path:

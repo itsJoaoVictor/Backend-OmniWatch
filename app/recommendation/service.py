@@ -256,22 +256,47 @@ def check_etag_match(client_etag: Optional[str], current_etag: str) -> bool:
     client_tags = [t.strip().lstrip("W/").strip('"') for t in client_etag.split(",")]
     return curr_clean in client_tags or "*" in client_tags
 
+def _normalize_seen_keys(seen_ids: Optional[Set[Any]]) -> Set[Tuple[str, int]]:
+    """
+    Converte `seen_ids` em chaves canônicas `(media_type, tmdb_id)`.
+    - Se já for tupla `(media_type, tmdb_id)`, preserva apenas o tipo exato (zero colisão cross-mídia).
+    - Compatibilidade retroativa: se for `int` puro legado, expande para ambos os tipos.
+    """
+    normalized: Set[Tuple[str, int]] = set()
+    if not seen_ids:
+        return normalized
+    for entry in seen_ids:
+        if isinstance(entry, tuple) and len(entry) == 2:
+            mtype = str(entry[0] or "").strip().lower()
+            try:
+                tid_int = int(entry[1])
+            except (TypeError, ValueError):
+                continue
+            if mtype in ("movie", "tv"):
+                normalized.add((mtype, tid_int))
+            else:
+                normalized.add(("movie", tid_int))
+                normalized.add(("tv", tid_int))
+        else:
+            try:
+                tid_int = int(entry)
+                normalized.add(("movie", tid_int))
+                normalized.add(("tv", tid_int))
+            except (TypeError, ValueError):
+                continue
+    return normalized
+
+
 def generate_recommendations_etag(
     user_id: str,
     record: Optional[Any],
-    seen_ids: Optional[Set[int]] = None,
+    seen_ids: Optional[Set[Any]] = None,
     section: str = "explore",
     extra: str = ""
 ) -> str:
     """
-    Gera um ETag HTTP determinístico e ultrarrápido em O(1) baseado no estado
-    de geração das recomendações do usuário no PostgreSQL.
-    Permite responder com HTTP 304 Not Modified (payload de 0 bytes) sem serializar JSON nem
-    gastar CPU e conexões do Galaxy A9 caso nada tenha mudado.
-
-    Se o worker em segundo plano gerar novas recomendações (last_generated_at),
-    se itens forem ejetados/dispensados (updated_at) ou se novas obras forem adicionadas
-    à lista (seen_ids), o hash se altera imediatamente, forçando a revalidação (HTTP 200).
+    Gera um ETag HTTP determinístico baseado no estado de geração das recomendações
+    do usuário no PostgreSQL e em todas as chaves vistas `(media_type, tmdb_id)`.
     """
     if not record:
         return f'"{hashlib.md5(f"{user_id}:{section}:empty:{extra}".encode()).hexdigest()}"'
@@ -289,12 +314,15 @@ def generate_recommendations_etag(
     is_stale = "1" if getattr(record, "is_stale", False) else "0"
 
     seen_count = len(seen_ids) if seen_ids else 0
-    seen_sample = ""
+    seen_sig = ""
     if seen_ids:
-        # Soma determinística de uma amostra dos IDs para hash em O(1)
-        seen_sample = str(sum(list(seen_ids)[:15]))
+        tokens = sorted(
+            f"{e[0]}:{e[1]}" if (isinstance(e, tuple) and len(e) == 2) else str(e)
+            for e in seen_ids
+        )
+        seen_sig = hashlib.md5(",".join(tokens).encode("utf-8")).hexdigest()[:12]
 
-    raw = f"{user_id}:{section}:{last_gen}:{updated}:{is_stale}:{seen_count}:{seen_sample}:{extra}"
+    raw = f"{user_id}:{section}:{last_gen}:{updated}:{is_stale}:{seen_count}:{seen_sig}:{extra}"
     digest = hashlib.md5(raw.encode("utf-8")).hexdigest()
     return f'"{digest}"'
 
@@ -603,6 +631,11 @@ def notify_user_media_action(
     """
     user_id_str = str(user_id)
     recommendations_seen_cache.delete_prefix(user_id_str)
+    try:
+        from app.recommendation.collaborative import invalidate_als_cache
+        invalidate_als_cache()
+    except Exception:
+        pass
     if user_id_str not in _user_recent_media_ids:
         _user_recent_media_ids[user_id_str] = set()
 
@@ -705,10 +738,11 @@ async def compute_and_save_user_recommendations(
             logger.info(f"[RECS-SERVICE] Iniciando geração completa de recomendações para o usuário {user_id_str}...")
 
             current_impressions = dict(record.impressions or {}) if record else {}
+            shared_ctx: Dict[str, Any] = {}
 
             try:
                 explore_data = await get_personalized_recommendations(
-                    session, user_id_str, top_k=50, impressions_map=current_impressions
+                    session, user_id_str, top_k=50, impressions_map=current_impressions, shared_context=shared_ctx
                 )
             except Exception as e:
                 logger.error(f"[RECS-SERVICE] Erro ao gerar explore_recommendations para {user_id_str}: {e}")
@@ -733,7 +767,9 @@ async def compute_and_save_user_recommendations(
                 upcoming_data = record.upcoming_items if record else {}
 
             try:
-                personas_data = await get_persona_recommendations(session, user_id_str, top_k_per_persona=25, exclude_keys=_cascade_excluded_keys)
+                personas_data = await get_persona_recommendations(
+                    session, user_id_str, top_k_per_persona=25, exclude_keys=_cascade_excluded_keys, shared_context=shared_ctx
+                )
             except Exception as e:
                 logger.error(f"[RECS-SERVICE] Erro ao gerar persona_recommendations para {user_id_str}: {e}")
                 personas_data = record.personas_items if record else []
@@ -2344,7 +2380,7 @@ async def ensure_explore_minimum_items(
     user_id: str,
     record: Optional[UserRecommendation],
     explore_items: List[Dict[str, Any]],
-    seen_ids: Optional[Set[int]] = None,
+    seen_ids: Optional[Set[Any]] = None,
     target_per_type: int = EXPLORE_TARGET_PER_TYPE,
     min_per_type: int = EXPLORE_MIN_PER_TYPE,
 ) -> Tuple[List[Dict[str, Any]], bool]:
@@ -2357,15 +2393,7 @@ async def ensure_explore_minimum_items(
     if not items and record is None:
         return items, False
 
-    extra_excluded: Set[Tuple[str, int]] = set()
-    if seen_ids:
-        for tid in seen_ids:
-            try:
-                tid_int = int(tid)
-                extra_excluded.add(("movie", tid_int))
-                extra_excluded.add(("tv", tid_int))
-            except (TypeError, ValueError):
-                pass
+    extra_excluded = _normalize_seen_keys(seen_ids)
 
     replenished_any = False
     still_below_min = False
@@ -2854,7 +2882,7 @@ async def ensure_auxiliary_sections_minimum(
     personas_items: List[Dict[str, Any]],
     upcoming_movies: List[Dict[str, Any]],
     upcoming_tv: List[Dict[str, Any]],
-    seen_ids: Optional[Set[int]] = None,
+    seen_ids: Optional[Set[Any]] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]], bool]:
     """
     Garante que 'Na Sua Vibe Recente', 'Facetas de Gosto' e 'Próximos Lançamentos'
@@ -2869,15 +2897,7 @@ async def ensure_auxiliary_sections_minimum(
     if record is None:
         return vibe_list, personas_list, up_m_list, up_t_list, False
 
-    extra_excluded: Set[Tuple[str, int]] = set()
-    if seen_ids:
-        for tid in seen_ids:
-            try:
-                tid_int = int(tid)
-                extra_excluded.add(("movie", tid_int))
-                extra_excluded.add(("tv", tid_int))
-            except (TypeError, ValueError):
-                pass
+    extra_excluded = _normalize_seen_keys(seen_ids)
 
     explore_keys = {
         (it.get("media_type", "movie"), int(it.get("id") or it.get("tmdb_id")))

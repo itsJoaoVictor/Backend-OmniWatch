@@ -272,6 +272,8 @@ async def update_user_profile(
             if media_emb:
                 media.embedding = media_emb
                 await db.commit()
+                from app.recommendation.vector_search import invalidate_vector_cache
+                invalidate_vector_cache()
         except Exception as e:
             logger.warning(f"Erro ao gerar embedding de media {getattr(media, 'id', None)}: {e}")
 

@@ -387,6 +387,39 @@ async def fetch_discover_candidates(
     return movie_cands + tv_cands
 
 
+def resolve_safe_media_type(item: Dict[str, Any]) -> Optional[str]:
+    """
+    Resolve e valida o media_type ('movie' ou 'tv') de forma segura sem adivinhação cega.
+    Evita colisão cross-mídia (ex.: sobrescrever embedding de Série com Filme de mesmo tmdb_id)
+    mesmo quando o campo `media_type` estiver ausente no dicionário.
+    Retorna None se for realmente ambíguo/indeterminável.
+    """
+    if not isinstance(item, dict):
+        return None
+    raw = str(item.get("media_type") or "").strip().lower()
+    if raw in ("movie", "tv"):
+        return raw
+
+    has_tv_signals = bool(
+        item.get("first_air_date")
+        or item.get("episode_run_time")
+        or item.get("number_of_seasons")
+        or item.get("number_of_episodes")
+        or (item.get("name") and not item.get("title"))
+    )
+    has_movie_signals = bool(
+        item.get("release_date")
+        and not item.get("first_air_date")
+        and not item.get("name")
+    ) or bool(item.get("title") and not item.get("name") and not item.get("first_air_date"))
+
+    if has_tv_signals and not has_movie_signals:
+        return "tv"
+    if has_movie_signals and not has_tv_signals:
+        return "movie"
+    return None
+
+
 async def enrich_candidates_with_details(
     candidates: List[Dict[str, Any]],
     user_vector: Optional[Dict[str, float]] = None,
@@ -598,20 +631,28 @@ async def enrich_candidates_with_details(
     # === BATCH EMBEDDINGS OPENROUTER (Sub-etapa 2.2) ===
     if db:
         try:
-            cand_keys = [(c.get("media_type", "movie"), c["id"]) for c in enriched if "id" in c]
+            cand_tmdb_ids = list({c["id"] for c in enriched if c.get("id")})
             from app.media.models import Media as MediaModel
-            cand_tmdb_ids = [k[1] for k in cand_keys]
             media_rows = (await db.execute(
                 select(MediaModel)
                 .where(MediaModel.tmdb_id.in_(cand_tmdb_ids))
-            )).scalars().all()
-            existing_media_map = {(row.media_type or "movie", row.tmdb_id): row for row in media_rows}
+            )).scalars().all() if cand_tmdb_ids else []
+            existing_media_map = {
+                (row.media_type, row.tmdb_id): row
+                for row in media_rows
+                if row.media_type in ("movie", "tv")
+            }
             existing_embs = {k: row.embedding for k, row in existing_media_map.items() if row.embedding is not None}
 
             cands_to_embed = []
             texts_to_embed = []
             for c in enriched:
-                m_key = (c.get("media_type", "movie"), c.get("id"))
+                safe_mtype = resolve_safe_media_type(c)
+                if not safe_mtype:
+                    # Sem media_type determinável, nunca reutiliza nem grava embedding para evitar corrupção cross-mídia
+                    continue
+                c["media_type"] = safe_mtype
+                m_key = (safe_mtype, c.get("id"))
                 # Sincroniza vote_average / vote_count / genres no Media local caso estivessem zerados
                 row_m = existing_media_map.get(m_key)
                 if row_m is not None:
@@ -661,16 +702,16 @@ async def enrich_candidates_with_details(
                     if emb:
                         cand_item["embedding"] = emb
                         cid = cand_item["id"]
-                        mtype = cand_item.get("media_type", "movie")
+                        mtype = resolve_safe_media_type(cand_item)
+                        if not mtype:
+                            continue
                         key = (mtype, cid)
                         if key in added_keys:
                             continue
                         added_keys.add(key)
                         dm_val = cand_item.get("decision_metadata")
                         editorial_info = resolve_editorial_classification(cand_item) if dm_val else None
-                        existing_m = (await db.execute(
-                            select(MediaModel).where(MediaModel.tmdb_id == cid, MediaModel.media_type == mtype)
-                        )).scalars().first()
+                        existing_m = existing_media_map.get(key)
                         if existing_m:
                             existing_m.embedding = emb
                             if cand_item.get("popularity"):
@@ -688,42 +729,34 @@ async def enrich_candidates_with_details(
                                 existing_m.content_format = editorial_info["content_format"]
                                 existing_m.content_tier = editorial_info["content_tier"]
                         else:
-                            by_tmdb = (await db.execute(
-                                select(MediaModel).where(MediaModel.tmdb_id == cid)
-                            )).scalars().first()
-                            if by_tmdb:
-                                by_tmdb.embedding = emb
-                                if dm_val and editorial_info:
-                                    by_tmdb.decision_metadata = dm_val
-                                    by_tmdb.content_format = editorial_info["content_format"]
-                                    by_tmdb.content_tier = editorial_info["content_tier"]
-                            else:
-                                new_m = MediaModel(
-                                    tmdb_id=cid,
-                                    media_type=mtype,
-                                    title=cand_item.get("title") or "Mídia",
-                                    poster_path=cand_item.get("poster_path"),
-                                    backdrop_path=cand_item.get("backdrop_path"),
-                                    original_language=cand_item.get("original_language"),
-                                    genres=[
-                                        g if isinstance(g, dict) else {"id": 0, "name": str(g)}
-                                        for g in cand_item.get("genres", [])
-                                    ] if isinstance(cand_item.get("genres"), list) else [],
-                                    directors=cand_item.get("crew", []),
-                                    main_cast=cand_item.get("cast", []),
-                                    keywords=cand_item.get("keywords_list", []),
-                                    runtime=int(cand_item.get("runtime") or 0),
-                                    popularity=float(cand_item.get("popularity", 0.0) or 0.0),
-                                    vote_average=float(cand_item.get("vote_average", 0.0) or 0.0),
-                                    vote_count=int(cand_item.get("vote_count", 0) or 0),
-                                    belongs_to_collection=cand_item.get("belongs_to_collection"),
-                                    watch_providers_br=cand_item.get("flatrate_providers_br") or cand_item.get("watch_providers_br", []),
-                                    embedding=emb,
-                                    decision_metadata=dm_val,
-                                    content_format=editorial_info["content_format"] if editorial_info else None,
-                                    content_tier=editorial_info["content_tier"] if editorial_info else None,
-                                )
-                                db.add(new_m)
+                            # Nunca faz fallback por tmdb_id sem media_type (evita sobrescrever Série com Filme e vice-versa)
+                            new_m = MediaModel(
+                                tmdb_id=cid,
+                                media_type=mtype,
+                                title=cand_item.get("title") or "Mídia",
+                                poster_path=cand_item.get("poster_path"),
+                                backdrop_path=cand_item.get("backdrop_path"),
+                                original_language=cand_item.get("original_language"),
+                                genres=[
+                                    g if isinstance(g, dict) else {"id": 0, "name": str(g)}
+                                    for g in cand_item.get("genres", [])
+                                ] if isinstance(cand_item.get("genres"), list) else [],
+                                directors=cand_item.get("crew", []),
+                                main_cast=cand_item.get("cast", []),
+                                keywords=cand_item.get("keywords_list", []),
+                                runtime=int(cand_item.get("runtime") or 0),
+                                popularity=float(cand_item.get("popularity", 0.0) or 0.0),
+                                vote_average=float(cand_item.get("vote_average", 0.0) or 0.0),
+                                vote_count=int(cand_item.get("vote_count", 0) or 0),
+                                belongs_to_collection=cand_item.get("belongs_to_collection"),
+                                watch_providers_br=cand_item.get("flatrate_providers_br") or cand_item.get("watch_providers_br", []),
+                                embedding=emb,
+                                decision_metadata=dm_val,
+                                content_format=editorial_info["content_format"] if editorial_info else None,
+                                content_tier=editorial_info["content_tier"] if editorial_info else None,
+                            )
+                            db.add(new_m)
+                            existing_media_map[key] = new_m
 
             if decision_results:
                 for idx, dm in decision_results.items():
@@ -742,6 +775,9 @@ async def enrich_candidates_with_details(
                             row_m.runtime = int(cand_item.get("runtime") or 0)
             if texts_to_embed or decision_results:
                 await db.commit()
+                if texts_to_embed:
+                    from app.recommendation.vector_search import invalidate_vector_cache
+                    invalidate_vector_cache()
         except Exception as e:
             try:
                 await db.rollback()
@@ -1104,11 +1140,18 @@ async def get_personalized_recommendations(
     user_id: str,
     top_k: int = 50,
     persona_id: Optional[str] = None,
-    impressions_map: Optional[Dict[str, int]] = None
+    impressions_map: Optional[Dict[str, int]] = None,
+    shared_context: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
-    # Get user profile
-    user_result = await db.execute(select(User).where(User.id == user_id))
-    user = user_result.scalars().first()
+    ctx = shared_context if shared_context is not None else {}
+
+    # Get user profile (reaproveita entre Explore e Personas no mesmo recálculo)
+    if "user" in ctx and str(getattr(ctx["user"], "id", "")) == str(user_id):
+        user = ctx["user"]
+    else:
+        user_result = await db.execute(select(User).where(User.id == user_id))
+        user = user_result.scalars().first()
+        ctx["user"] = user
 
     if not user or not user.feature_vector:
         return []  # Cold start
@@ -1117,21 +1160,36 @@ async def get_personalized_recommendations(
     user_embedding = user.embedding
     user_taste_clusters = user.taste_clusters or []
 
+    discover_by_persona = ctx.setdefault("discover_by_persona", {})
+
     # V2: Se uma Persona específica foi selecionada, direciona os vetores para o polo do cluster
     if persona_id and user_taste_clusters:
         target_persona = next((p for p in user_taste_clusters if str(p.get("id")) == str(persona_id)), None)
         if target_persona:
             user_vector = target_persona.get("feature_vector") or user_vector
             user_embedding = target_persona.get("centroid_embedding") or user_embedding
-        discover_candidates = await fetch_discover_candidates(user_vector, db=db, user_id=user_id, persona_id=str(persona_id))
+        pid_key = str(persona_id)
+        if pid_key in discover_by_persona:
+            discover_candidates = list(discover_by_persona[pid_key])
+        else:
+            discover_candidates = await fetch_discover_candidates(user_vector, db=db, user_id=user_id, persona_id=pid_key)
+            discover_by_persona[pid_key] = discover_candidates
     elif user_taste_clusters and len(user_taste_clusters) > 1:
         # Pescaria Multi-Persona para o Carrossel Geral: busca candidatos para o perfil geral + cada faceta
         tasks = [fetch_discover_candidates(user_vector, db=db, user_id=user_id)]
-        tasks.extend([
-            fetch_discover_candidates(p.get("feature_vector") or user_vector, db=db, user_id=user_id, persona_id=p.get("id"))
-            for p in user_taste_clusters
-        ])
+        persona_ids_order = []
+        for p in user_taste_clusters:
+            pid_key = str(p.get("id"))
+            persona_ids_order.append(pid_key)
+            tasks.append(
+                fetch_discover_candidates(p.get("feature_vector") or user_vector, db=db, user_id=user_id, persona_id=p.get("id"))
+            )
         results = await asyncio.gather(*tasks, return_exceptions=True)
+
+        # Armazena resultados por persona para reuso em get_persona_recommendations (evita repetir discover)
+        for pid_key, batch in zip(persona_ids_order, results[1:]):
+            if isinstance(batch, list):
+                discover_by_persona[pid_key] = batch
 
         # Intercala em round-robin separadamente por formato (movie e tv) para nenhuma faceta dominar o topo
         def _round_robin_by_type(batches: List[Any], mtype: str) -> List[Dict[str, Any]]:
@@ -1164,46 +1222,63 @@ async def get_personalized_recommendations(
         build_enriched_dismissed_snapshots,
         DismissPenaltyContext,
     )
-    user_list = await get_user_list(db, user_id)
-    seen_media_keys = {(item.media.media_type, item.media.tmdb_id) for item in user_list if item.media}
-    seen_series_titles = {
-        _extract_base_franchise_title(getattr(item.media, "title", None))
-        for item in user_list
-        if item.media and getattr(item.media, "media_type", "") == "tv" and getattr(item.media, "title", None)
-    }
-    seen_series_titles.discard("")
-    dismissed_keys = await get_hidden_media_keys(db, user_id)
-    dismissed_records = await get_user_dismissed_records(db, user_id)
-    dismissed_snapshots = await build_enriched_dismissed_snapshots(db, dismissed_records, user_id=user_id)
-    seen_media_keys = seen_media_keys.union(dismissed_keys)
+    if "user_list_data" in ctx:
+        (
+            base_seen_media_keys,
+            seen_series_titles,
+            dismissed_snapshots,
+            user_item_snapshots,
+            penalty_ctx,
+        ) = ctx["user_list_data"]
+        seen_media_keys = set(base_seen_media_keys)
+    else:
+        user_list = await get_user_list(db, user_id)
+        seen_media_keys = {(item.media.media_type, item.media.tmdb_id) for item in user_list if item.media}
+        seen_series_titles = {
+            _extract_base_franchise_title(getattr(item.media, "title", None))
+            for item in user_list
+            if item.media and getattr(item.media, "media_type", "") == "tv" and getattr(item.media, "title", None)
+        }
+        seen_series_titles.discard("")
+        dismissed_keys = await get_hidden_media_keys(db, user_id)
+        dismissed_records = await get_user_dismissed_records(db, user_id)
+        dismissed_snapshots = await build_enriched_dismissed_snapshots(db, dismissed_records, user_id=user_id)
+        seen_media_keys = seen_media_keys.union(dismissed_keys)
 
-    # Cria snapshots imutáveis em memória para isolar do ciclo de vida da sessão SQLAlchemy
-    user_item_snapshots = []
-    for it in user_list:
-        try:
-            m = getattr(it, "media", None)
-            ep_list = getattr(it, "episodes", []) or []
-            ep_rewatches = sum((getattr(ep, "rewatch_count", 0) or 0) for ep in ep_list)
-            user_item_snapshots.append({
-                "title": getattr(m, "title", None) if m else None,
-                "media_type": getattr(m, "media_type", "movie") if m else "movie",
-                "embedding": getattr(m, "embedding", None) if m else None,
-                "content_format": getattr(m, "content_format", None) if m else None,
-                "content_tier": getattr(m, "content_tier", None) if m else None,
-                "decision_metadata": getattr(m, "decision_metadata", None) if m else None,
-                "runtime": getattr(m, "runtime", 0) if m else 0,
-                "genres": getattr(m, "genres", []) if m else [],
-                "media_obj": m,
-                "rating": getattr(it, "rating", None),
-                "status": getattr(it, "status", None),
-                "is_favorite": getattr(it, "is_favorite", False),
-                "rewatch_count": getattr(it, "rewatch_count", 0) or 0,
-                "ep_rewatches": ep_rewatches,
-            })
-        except Exception:
-            pass
+        # Cria snapshots imutáveis em memória para isolar do ciclo de vida da sessão SQLAlchemy
+        user_item_snapshots = []
+        for it in user_list:
+            try:
+                m = getattr(it, "media", None)
+                ep_list = getattr(it, "episodes", []) or []
+                ep_rewatches = sum((getattr(ep, "rewatch_count", 0) or 0) for ep in ep_list)
+                user_item_snapshots.append({
+                    "title": getattr(m, "title", None) if m else None,
+                    "media_type": getattr(m, "media_type", "movie") if m else "movie",
+                    "embedding": getattr(m, "embedding", None) if m else None,
+                    "content_format": getattr(m, "content_format", None) if m else None,
+                    "content_tier": getattr(m, "content_tier", None) if m else None,
+                    "decision_metadata": getattr(m, "decision_metadata", None) if m else None,
+                    "runtime": getattr(m, "runtime", 0) if m else 0,
+                    "genres": getattr(m, "genres", []) if m else [],
+                    "media_obj": m,
+                    "rating": getattr(it, "rating", None),
+                    "status": getattr(it, "status", None),
+                    "is_favorite": getattr(it, "is_favorite", False),
+                    "rewatch_count": getattr(it, "rewatch_count", 0) or 0,
+                    "ep_rewatches": ep_rewatches,
+                })
+            except Exception:
+                pass
 
-    penalty_ctx = DismissPenaltyContext(dismissed_snapshots, user_items=user_item_snapshots) if dismissed_snapshots else None
+        penalty_ctx = DismissPenaltyContext(dismissed_snapshots, user_items=user_item_snapshots) if dismissed_snapshots else None
+        ctx["user_list_data"] = (
+            set(seen_media_keys),
+            seen_series_titles,
+            dismissed_snapshots,
+            user_item_snapshots,
+            penalty_ctx,
+        )
 
     filtered_discover_movies = [
         c for c in discover_candidates
@@ -1543,12 +1618,60 @@ async def get_personalized_recommendations(
             apply_neural_rerank(raw_tv, query=explore_rerank_query, user_vector=user_vector),
         )
 
+    def _interleave_editorial_slots(
+        affinity: List[Dict[str, Any]],
+        discovery: List[Dict[str, Any]],
+        surprise: List[Dict[str, Any]],
+        target: int,
+    ) -> List[Dict[str, Any]]:
+        """
+        Preserva o pódio (#1-#3) de afinidade e intercala descobertas/pontes narrativas e
+        surpresas logo na 1ª dobra (#4, #8, #12, ...) sem reordenar tudo por match_score.
+        """
+        if target <= 0:
+            return []
+        aff_q = list(affinity)
+        disc_q = list(discovery)
+        surp_q = list(surprise)
+
+        out: List[Dict[str, Any]] = []
+        # Slots #1-#3 (Hero + Pódio): maiores campeões de afinidade (ordem DPP / Persona)
+        for _ in range(3):
+            if aff_q and len(out) < target:
+                out.append(aff_q.pop(0))
+
+        # A partir do slot #4: intercala 1 Descoberta/Surpresa a cada 3 itens de Afinidade
+        disc_turn = True
+        while len(out) < target and (aff_q or disc_q or surp_q):
+            picked_special = False
+            if disc_turn and disc_q:
+                out.append(disc_q.pop(0))
+                picked_special = True
+            elif not disc_turn and surp_q:
+                out.append(surp_q.pop(0))
+                picked_special = True
+            elif disc_q:
+                out.append(disc_q.pop(0))
+                picked_special = True
+            elif surp_q:
+                out.append(surp_q.pop(0))
+                picked_special = True
+            disc_turn = not disc_turn
+
+            for _ in range(3):
+                if aff_q and len(out) < target:
+                    out.append(aff_q.pop(0))
+            if not picked_special and not aff_q:
+                break
+
+        return out[:target]
+
     def select_mixed(
         pool: List[Dict[str, Any]],
         target: int,
         min_score: float = MIN_COMPATIBILITY_SCORE,
     ) -> List[Dict[str, Any]]:
-        """Mix ~70% afinidade / ~20% descoberta adjacente / ~10% surpresa, estritamente dentro de [min_score, 100%]."""
+        """Mix ~70% afinidade / ~20% descoberta adjacente / ~10% surpresa com slots intercalados."""
         if not pool:
             return []
         in_range_pool = [c for c in pool if float(c.get("match_score") or 0.0) >= min_score]
@@ -1556,12 +1679,24 @@ async def get_personalized_recommendations(
 
         n_aff = max(1, int(round(target * 0.7)))
         n_disc = int(round(target * 0.2))
-        picked = _cap_per_franchise(select_diverse(working_pool, n_aff * 2), n_aff)
-        chosen_ids = {c["id"] for c in picked}
+        aff = _cap_per_franchise(select_diverse(working_pool, n_aff * 2), n_aff)
+        chosen_ids = {c["id"] for c in aff}
         rest = [c for c in working_pool if c["id"] not in chosen_ids]
-        disc = _pick_discovery(rest, user_vector, n_disc, min_score=min_score)
-        picked.extend(disc)
-        chosen_ids |= {c["id"] for c in disc}
+
+        # Prioriza pontes narrativas promovidas pelo Rerank dentro dos slots de descoberta
+        rerank_bridges = [
+            c for c in rest
+            if float(c.get("match_score") or 0.0) >= min_score
+            and "🎯 Ponte Narrativa" in (c.get("match_tags") or [])
+        ]
+        rerank_bridges.sort(key=lambda c: float(c.get("match_score") or 0.0), reverse=True)
+        disc_picked = list(rerank_bridges[:n_disc])
+        disc_ids = {c["id"] for c in disc_picked}
+        if len(disc_picked) < n_disc:
+            rem_for_disc = [c for c in rest if c["id"] not in disc_ids]
+            disc_picked.extend(_pick_discovery(rem_for_disc, user_vector, n_disc - len(disc_picked), min_score=min_score))
+
+        chosen_ids |= {c["id"] for c in disc_picked}
         # surpresa: alta qualidade combinada com compatibilidade dentro do range [min_score, 100%]
         rest_in_range = [
             c for c in working_pool
@@ -1571,9 +1706,10 @@ async def get_personalized_recommendations(
             rest_in_range,
             key=lambda c: float(c.get("match_score") or 0.0) * 0.55 + _damped_quality(c) * 4.5,
             reverse=True,
-        )[: max(0, target - len(picked))]
-        picked.extend(surprise)
-        return _cap_per_franchise(picked, target)
+        )[: max(0, target - len(aff) - len(disc_picked))]
+
+        interleaved = _interleave_editorial_slots(aff, disc_picked, surprise, target)
+        return _cap_per_franchise(interleaved, target)
 
     resting_map = (impressions_map or {}).get("_resting") if isinstance(impressions_map, dict) else None
     resting_keys: Set[str] = (
@@ -1590,7 +1726,8 @@ async def get_personalized_recommendations(
     ) -> List[Dict[str, Any]]:
         """
         Seleciona, limita franquias e garante que toda sugestão fique no range [min_score, 100%],
-        mantendo ordem estrita decrescente de match_score (nunca exibe % menor antes de % maior).
+        preservando a ordem dos slots intercalados / DPP (pódio de afinidade em #1-#3 e
+        descobertas/pontes narrativas intercaladas a partir de #4).
         Obras em descanso temporário (`_resting`) são omitidas neste ciclo quando há substitutas
         suficientes no pool ativo, retornando naturalmente ao topo após o cooldown.
         """
@@ -1616,11 +1753,11 @@ async def get_personalized_recommendations(
             picked = select_mixed(filtered_pool, target, min_score=min_score)
 
         # Remove qualquer candidato abaixo de min_score se houver substitutos dentro do range [min_score, 100%]
+        # Preserva a ordem dos slots intercalados / DPP (não reordena tudo por match_score!)
         picked_in_range = [c for c in picked if float(c.get("match_score") or 0.0) >= min_score]
         if len(in_range_raw) >= target:
             picked = picked_in_range
 
-        picked.sort(key=lambda x: x.get("match_score", 0), reverse=True)
         picked = _cap_per_franchise(picked, target)
 
         # Backfill 1: substitui/completa prioritariamente com candidatos ativos dentro do range [min_score, 100%]
@@ -1661,7 +1798,6 @@ async def get_personalized_recommendations(
             left_any.sort(key=lambda x: x.get("match_score", 0), reverse=True)
             picked.extend(left_any[: target - len(picked)])
 
-        picked.sort(key=lambda x: x.get("match_score", 0), reverse=True)
         return picked[:target]
 
     target_movies = top_k // 2
@@ -1670,8 +1806,21 @@ async def get_personalized_recommendations(
     selected_movies = _finalize_media_section(raw_movies, target_movies, "movie")
     selected_tv = _finalize_media_section(raw_tv, target_tv, "tv")
 
-    diverse_recommendations = selected_movies + selected_tv
-    diverse_recommendations.sort(key=lambda x: x.get("match_score", 0), reverse=True)
+    # Intercala Filmes e Séries em round-robin preservando a ordem de slots/DPP de cada formato
+    first_list, second_list = (selected_movies, selected_tv)
+    if selected_tv and (
+        not selected_movies
+        or float(selected_tv[0].get("match_score") or 0.0) > float(selected_movies[0].get("match_score") or 0.0)
+    ):
+        first_list, second_list = (selected_tv, selected_movies)
+
+    diverse_recommendations: List[Dict[str, Any]] = []
+    max_len = max(len(first_list), len(second_list))
+    for i in range(max_len):
+        if i < len(first_list):
+            diverse_recommendations.append(first_list[i])
+        if i < len(second_list):
+            diverse_recommendations.append(second_list[i])
 
     # Limpa dados internos temporários antes de retornar (O(1) por chave, eliminando embeddings vazados)
     for item in diverse_recommendations:
@@ -1699,15 +1848,21 @@ async def get_persona_recommendations(
     db: AsyncSession,
     user_id: str,
     top_k_per_persona: int = 25,
-    exclude_keys: Optional[Set[Tuple[str, int]]] = None
+    exclude_keys: Optional[Set[Tuple[str, int]]] = None,
+    shared_context: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
     """
     V2 — Perfis Multi-Cluster:
     Retorna as múltiplas Personas de interesse do usuário, cada uma com seus
     metadados (nome, emoji, top gêneros) e seu carrossel de recomendações exclusivo.
     """
-    user_result = await db.execute(select(User).where(User.id == user_id))
-    user = user_result.scalars().first()
+    ctx = shared_context if shared_context is not None else {}
+    if "user" in ctx and str(getattr(ctx["user"], "id", "")) == str(user_id):
+        user = ctx["user"]
+    else:
+        user_result = await db.execute(select(User).where(User.id == user_id))
+        user = user_result.scalars().first()
+        ctx["user"] = user
     if not user or not user.feature_vector:
         return []
 
@@ -1732,12 +1887,16 @@ async def get_persona_recommendations(
                 out.add(canon)
         return out
 
-    # 1) Busca candidatos de cada faceta (pool amplo para garantir o mínimo por aba)
+    # 1) Busca candidatos de cada faceta reaproveitando contexto compartilhado (user, lista, dismissed e discover)
     pool_size = max(70, top_k_per_persona * 3)
     raw_by_persona: Dict[Any, List[Dict[str, Any]]] = {}
     for p in clusters:
         raw_by_persona[p.get("id")] = await get_personalized_recommendations(
-            db=db, user_id=user_id, top_k=pool_size, persona_id=p.get("id")
+            db=db,
+            user_id=user_id,
+            top_k=pool_size,
+            persona_id=p.get("id"),
+            shared_context=ctx,
         )
 
     # 2) Atribuicao exclusiva com garantia de piso mínimo (top_k_per_persona):
@@ -2556,7 +2715,7 @@ async def get_recent_vibe_recommendations(
         rem_vibe = [c for c in scored_vibe if (c.get("media_type", "movie"), c.get("id")) not in have_vibe_ids]
         rem_vibe.sort(key=lambda x: x.get("match_score", 0), reverse=True)
         diverse_vibe.extend(rem_vibe[: top_k - len(diverse_vibe)])
-    diverse_vibe.sort(key=lambda x: x.get("match_score", 0), reverse=True)
+    # Preserva diretamente a ordem volumétrica do Fast Greedy DPP (não reordena por match_score)
 
     for it in diverse_vibe:
         it.pop("embedding", None)

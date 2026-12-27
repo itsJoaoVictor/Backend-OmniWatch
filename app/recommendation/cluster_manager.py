@@ -431,9 +431,11 @@ async def refine_user_clusters_llm_task(user_id: str):
 
             if llm_results:
                 updated_personas = {}
+                old_name_map: Dict[str, Tuple[str, str]] = {}
                 for c in clusters:
                     p_id = c.get("id")
                     if p_id in llm_results:
+                        old_name = (c.get("name") or "").strip()
                         meta = llm_results[p_id]
                         cand_name = meta.get("name")
                         if cand_name and is_valid_persona_name(cand_name):
@@ -445,6 +447,8 @@ async def refine_user_clusters_llm_task(user_id: str):
                         c["llm_enhanced"] = True
                         c["llm_generated_at"] = datetime.now(timezone.utc).isoformat()
                         updated_personas[p_id] = (c["name"], c.get("emoji", "✨"), c.get("tagline", ""))
+                        if old_name:
+                            old_name_map[old_name.lower()] = (c["name"], c.get("emoji", "✨"))
                     c.pop("needs_llm", None)
 
                 user.taste_clusters = list(clusters)
@@ -470,20 +474,21 @@ async def refine_user_clusters_llm_task(user_id: str):
                                 rec_record.personas_items = new_personas_items
                                 flag_modified(rec_record, "personas_items")
 
-                            # 2. Atualizar tags em explore_items
-                            if rec_record.explore_items:
+                            # 2. Atualizar tags em explore_items (correspondencia exata por nome antigo da persona)
+                            if rec_record.explore_items and old_name_map:
+                                marker = "Para sua faceta "
                                 for exp_item in rec_record.explore_items:
                                     tags = exp_item.get("match_tags") or []
                                     new_tags = []
                                     for t in tags:
-                                        replaced = False
-                                        for pid, (n_name, n_emoji, _) in updated_personas.items():
-                                            if "Para sua faceta" in t:
-                                                new_tags.append(f"{n_emoji} Para sua faceta {n_name}")
-                                                replaced = True
-                                                break
-                                        if not replaced:
-                                            new_tags.append(t)
+                                        if isinstance(t, str) and marker in t:
+                                            tag_persona_name = t.split(marker, 1)[1].strip().lower()
+                                            matched = old_name_map.get(tag_persona_name)
+                                            if matched:
+                                                n_name, n_emoji = matched
+                                                new_tags.append(f"{n_emoji} {marker}{n_name}")
+                                                continue
+                                        new_tags.append(t)
                                     exp_item["match_tags"] = new_tags
                                 flag_modified(rec_record, "explore_items")
                     except Exception as err:
