@@ -1297,13 +1297,16 @@ async def remove_from_list(db: AsyncSession, user_id: str, item_id: str):
     item = result.scalars().first()
     if item:
         is_movie = bool(item.media and item.media.media_type == "movie")
-        # Fase 3: Feedback Implícito - sinal negativo (-0.5) ao remover item da lista
-        if item.media:
-            from app.recommendation.profile_manager import update_user_profile
-            await update_user_profile(db, user_id, item, item.media, explicit_scale=-0.5)
+        deleted_media = item.media
 
+        # Deleta e confirma ANTES de reconstruir o perfil para não reincluir a obra removida
         await db.delete(item)
         await db.commit()
+
+        if deleted_media:
+            from app.recommendation.profile_manager import update_user_profile
+            await update_user_profile(db, user_id, None, deleted_media, explicit_scale=-0.5)
+
         invalidate_user_stats_cache(user_id)
         if is_movie:
             try:

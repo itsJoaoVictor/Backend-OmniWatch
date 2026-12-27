@@ -467,6 +467,16 @@ def compute_recent_vibe_profile(
     return scaled_vector, vibe_embedding, seed_keys
 
 
+def calculate_episode_rating_scale(rating: Optional[float]) -> float:
+    """
+    Escala de peso para nota explícita de episódio (reaproveita calculate_rating_scale
+    com amortecimento proporcional para não sobrepor a nota da série inteira).
+    """
+    if rating is None:
+        return 0.0
+    return round(calculate_rating_scale(rating) * 0.5, 2)
+
+
 def _compute_list_item_scale(item: Any) -> float:
     """
     Reproduz o peso exato (item_scale) de um UserListItem na construção de `rebuild_user_profile`,

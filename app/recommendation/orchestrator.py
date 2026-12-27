@@ -420,6 +420,53 @@ def resolve_safe_media_type(item: Dict[str, Any]) -> Optional[str]:
     return None
 
 
+def _find_first_unseen_prior_in_collection(
+    col_resp: Any,
+    current_tmdb_id: int,
+    user_seen_keys: Set[Tuple[str, int]],
+    today_str: Optional[str] = None,
+) -> Optional[int]:
+    """
+    Percorre os filmes já lançados de uma coleção do TMDB em ordem cronológica
+    até `current_tmdb_id` e retorna o ID do primeiro capítulo anterior não visto
+    em `user_seen_keys` (ex.: Despicable Me 4 -> 2 se só viu o 1; Pets 2 -> 1 se não viu nenhum).
+    """
+    if not col_resp or not getattr(col_resp, "parts", None):
+        return None
+
+    from datetime import datetime, timezone
+    cutoff = today_str or datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+    released_parts = []
+    for p in col_resp.parts:
+        pid = getattr(p, "id", None) or (p.get("id") if isinstance(p, dict) else None)
+        if not pid:
+            continue
+        rdate = str(
+            getattr(p, "release_date", None)
+            or (p.get("release_date") if isinstance(p, dict) else "")
+            or ""
+        ).strip()
+        if not rdate or len(rdate) < 4:
+            continue
+        if len(rdate) >= 10 and rdate[:10] > cutoff:
+            continue
+        released_parts.append((rdate, int(pid)))
+
+    if not released_parts:
+        return None
+
+    released_parts.sort(key=lambda x: x[0])
+
+    for _, pid in released_parts:
+        if pid == int(current_tmdb_id):
+            return None
+        if ("movie", pid) not in user_seen_keys:
+            return pid
+
+    return None
+
+
 async def enrich_candidates_with_details(
     candidates: List[Dict[str, Any]],
     user_vector: Optional[Dict[str, float]] = None,
@@ -507,7 +554,7 @@ async def enrich_candidates_with_details(
         try:
             if media_type == "movie":
                 details = await fetch_movie_details(tmdb_id)
-                # Curadoria Collection Gate (Sub-etapa 2.4): Redireciona para Filme 1 se franquia inédita
+                # Curadoria Collection Gate Progressivo: Redireciona para o primeiro capítulo anterior não visto
                 if allow_collection_redirect and hasattr(details, "belongs_to_collection") and details.belongs_to_collection and seen_keys is not None:
                     col = details.belongs_to_collection
                     col_id = col.id if hasattr(col, "id") else (col.get("id") if isinstance(col, dict) else None)
@@ -515,19 +562,16 @@ async def enrich_candidates_with_details(
                         try:
                             from app.details.services import fetch_collection_details
                             col_resp = await fetch_collection_details(col_id)
-                            if col_resp and col_resp.parts:
-                                sorted_parts = sorted(
-                                    col_resp.parts,
-                                    key=lambda p: (getattr(p, "release_date", None) or (p.get("release_date") if isinstance(p, dict) else "")) or "9999"
-                                )
-                                if sorted_parts:
-                                    first_p = sorted_parts[0]
-                                    first_id = getattr(first_p, "id", None) or (first_p.get("id") if isinstance(first_p, dict) else None)
-                                    if first_id and first_id != tmdb_id and ("movie", first_id) not in seen_keys:
-                                        first_details = await fetch_movie_details(first_id)
-                                        details = first_details
-                                        candidate["id"] = first_details.id
-                                        candidate["_collection_redirect"] = True
+                            target_id = _find_first_unseen_prior_in_collection(
+                                col_resp,
+                                current_tmdb_id=int(tmdb_id),
+                                user_seen_keys=seen_keys,
+                            )
+                            if target_id and target_id != tmdb_id:
+                                first_details = await fetch_movie_details(target_id)
+                                details = first_details
+                                candidate["id"] = first_details.id
+                                candidate["_collection_redirect"] = True
                         except Exception:
                             pass
 
@@ -1478,10 +1522,9 @@ async def get_personalized_recommendations(
     if not all_candidates:
         return []
 
-    seen_candidate_keys = {(c.get("media_type", "movie"), c.get("id")) for c in all_candidates if "id" in c}
-    combined_seen_keys = seen_media_keys | seen_candidate_keys
-
     # 3. Enriquece apenas candidatos rasos que não possuem metadados completos (incluindo gêneros)
+    # IMPORTANTE: passa APENAS seen_media_keys (o que o usuário realmente viu/dispensou),
+    # NUNCA seen_candidate_keys, para não enganar o Collection Gate com filmes no pool!
     to_enrich = [
         c for c in all_candidates
         if not (c.get("cast") and c.get("keywords_list") and (c.get("genres") or c.get("genre_ids")))
@@ -1497,7 +1540,7 @@ async def get_personalized_recommendations(
         to_enrich,
         user_vector=user_vector,
         db=db,
-        seen_keys=combined_seen_keys
+        seen_keys=seen_media_keys
     ) if to_enrich else []
 
     # Garante que nenhum redirecionamento de franquia traga uma obra já vista e desduplica por (media_type, id)
@@ -1508,6 +1551,42 @@ async def get_personalized_recommendations(
         if ck[1] and ck not in seen_media_keys and ck not in seen_after_enrich:
             seen_after_enrich.add(ck)
             total_candidates.append(c)
+
+    # Filtro pós-pool de coleção para candidatos já enriquecidos (evita Pets 2 sem Pets 1 ou Despicable Me 4 sem 2)
+    already_enriched_keys = {(c.get("media_type", "movie"), c.get("id")) for c in already_enriched if c.get("id")}
+    if already_enriched_keys:
+        from app.details.services import fetch_collection_details
+        _col_cache: Dict[int, Any] = {}
+        gated_candidates = []
+        for c in total_candidates:
+            ck = (c.get("media_type", "movie"), c.get("id"))
+            if (
+                ck[0] == "movie"
+                and ck in already_enriched_keys
+                and not c.get("_collection_redirect")
+            ):
+                col = c.get("belongs_to_collection")
+                col_id = (
+                    (col.get("id") if isinstance(col, dict) else getattr(col, "id", None))
+                    if col
+                    else c.get("collection_tmdb_id")
+                )
+                if col_id:
+                    try:
+                        col_id_int = int(col_id)
+                        if col_id_int not in _col_cache:
+                            _col_cache[col_id_int] = await fetch_collection_details(col_id_int)
+                        prior_id = _find_first_unseen_prior_in_collection(
+                            _col_cache[col_id_int],
+                            current_tmdb_id=int(c["id"]),
+                            user_seen_keys=seen_media_keys,
+                        )
+                        if prior_id is not None:
+                            continue  # Descarta sequência fora de ordem
+                    except Exception:
+                        pass
+            gated_candidates.append(c)
+        total_candidates = gated_candidates
 
     # Fase 6: Busca embeddings locais pré-calculados para os candidatos usando chave composta
     candidate_tmdb_ids = [c["id"] for c in total_candidates if "id" in c]

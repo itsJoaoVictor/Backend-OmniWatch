@@ -737,6 +737,13 @@ async def compute_and_save_user_recommendations(
 
             logger.info(f"[RECS-SERVICE] Iniciando geração completa de recomendações para o usuário {user_id_str}...")
 
+            # Evolução automática das Personas (HDBSCAN local + Smart Cache should_refresh_cluster_llm)
+            try:
+                from app.recommendation.cluster_manager import compute_user_taste_clusters
+                await compute_user_taste_clusters(session, user_id_str)
+            except Exception as cluster_err:
+                logger.warning(f"[RECS-SERVICE] Erro ao evoluir personas para {user_id_str}: {cluster_err}")
+
             current_impressions = dict(record.impressions or {}) if record else {}
             shared_ctx: Dict[str, Any] = {}
 
